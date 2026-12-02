@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.12.0] - 2026-12-02
+
+Breaking: the Operit natural-language backend is removed entirely (`control_backend` is now `app` by default, `adb` remains diagnostic-only); `operit_task*` chat tools, dashboard task panels and the `trigger_workflow` ADB bridge are gone.
+
+- Split the two-phone architecture: the Personal phone runs sensing + reminders + night guard only (server-side `PERSONAL_ALLOWED_ACTIONS` gate plus matching app-side allowlists; `UiInputMethodService` is removed from the personal manifest); the Bot phone is the sole remote-control and UI-automation executor, while the Personal phone remains the requesting/approving control plane.
+- phone_action mutating actions now always require a user-approved proposal regardless of `enable_task_execute`; a legacy direct-execution escape hatch (`allow_legacy_direct_phone_action`, ADB diagnostics only) is explicit and off by default.
+- Proactive messaging distinguishes delivered / host-rejected / timed-out / failed outcomes; a night-guard warning that was not delivered never starts the grace countdown, and enforcement requires a fresh sample newer than the grace deadline on the same device and foreground package (R01).
+- Relay queue mutations persist candidate state to disk before swapping memory (storage failures return 503 with no phantom tasks), `POST /task` deduplicates by `idempotency_key`, result submission is idempotent per owning device, and `unknown` survives restarts within retention (R04, R13).
+- Pairing codes can recover devices that redeemed but never registered: replacement validation now checks both the fleet and pairing stores, and revoke error mapping is corrected (R07).
+- App 0.6.0 binds every credential to its canonical origin (scheme/host/port), clears stale secrets on origin change or HTTPS downgrade, and fails closed on mismatch in all outbound paths (R05); local quick actions carry the device id so Bot home shortcuts work (R08).
+- Tests: obsolete Operit suites removed, UI-task fixtures retargeted to Bot executors with a Personal requester, relay persistence regressions added. 641 passed + 323 subtests; dashboard JS 15/15.
+- See [0.12 release notes](docs/RELEASE_0_12.md) for the upgrade path and the review-finding mapping.
+
 ## [0.11.0] - 2026-11-13
 
 - Return requested, freshly verified page-result fields (title required; optional author, duration and URL may be null), bounded to 1–10 items. Models select evidence references; they do not invent result values.
