@@ -83,8 +83,26 @@ COMMAND_ACTIONS = frozenset({
     "ui_visual_action",
 })
 
+# Personal (primary) phone is restricted to sensing, reminders, and night-guard
+# suspend/unsuspend. UI automation and remote control actions are Bot-only.
+PERSONAL_ALLOWED_ACTIONS = frozenset({
+    "ping",
+    "status",
+    "quick_status",
+    "foreground_app",
+    "location",
+    "usage_stats",
+    "send_notification",
+    "suspend_app",
+    "unsuspend_app",
+    "suspend_video_apps",
+    "unsuspend_video_apps",
+})
+
 # Actions that change device state or expose screen content. The app prompts for
 # on-device confirmation unless the user opts that specific action out.
+# open_app/back/home and unsuspend stay out of this list on purpose: they are the
+# first steps of approved Bot UI tasks and the night guard's automatic restore.
 DANGEROUS_ACTIONS = frozenset({
     "close_app",
     "suspend_app",

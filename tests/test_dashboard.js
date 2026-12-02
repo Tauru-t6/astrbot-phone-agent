@@ -10,7 +10,7 @@ const { webcrypto } = require('node:crypto');
 const html = fs.readFileSync(path.join(__dirname,'../pages/phone-control/index.html'),'utf8');
 const script = [...html.matchAll(/<script>([\s\S]*?)<\/script>/g)][0][1];
 const defaults = {
-  control_backend:'app', operit_base_url:'', app_direct_urls:'http://phone.example:8260',
+  control_backend:'app', app_direct_urls:'http://phone.example:8260',
   allowed_user_ids:'owner', app_aliases_json:'{}', sleep_guard_packages:'video', sleep_guard_exempt_apps:'chat',
 };
 const status = config => ({success:true,control_backend:'app',config:config || defaults});
@@ -139,24 +139,12 @@ test('late status response cannot revert a just-saved configuration',async()=>{
 test('transport rejection and unsuccessful API responses produce visible local errors',async()=>{
   const d=await dashboard();
   d.transport.get=async()=>{throw Error('network offline');};
-  await d.context.loadTasks();
-  assert.equal(d.elements.get('tasksNotice').textContent,'network offline');
-  assert.equal(d.elements.get('tasksBtn').disabled,false);
+  await d.context.loadReminders();
+  assert.equal(d.elements.get('reminderListNotice').textContent,'network offline');
+  assert.equal(d.elements.get('remindersBtn').disabled,false);
   d.transport.get=async()=>({success:false,error:'permission denied'});
   await d.context.loadAudit();
   assert.equal(d.elements.get('auditNotice').textContent,'permission denied');
-});
-
-test('restart-interrupted tasks offer a manual retry while active and successful tasks do not',async()=>{
-  const d=await dashboard();
-  d.transport.get=async()=>({success:true,tasks:{
-    interrupted:{status:'interrupted'},active:{status:'running'},finished:{status:'completed'},
-  }});
-  await d.context.loadTasks();
-  const rendered=d.elements.get('taskList').innerHTML;
-  assert.match(rendered,/data-task-action="operit_task_retry" data-task-id="interrupted"/);
-  assert.equal((rendered.match(/data-task-action="operit_task_retry"/g) || []).length,1);
-  assert.match(rendered,/data-task-action="operit_task_cancel" data-task-id="active"/);
 });
 
 test('same read has one in-flight request even with simultaneous manual refreshes',async()=>{

@@ -311,15 +311,6 @@ class PolicyAndTextTests(unittest.IsolatedAsyncioTestCase):
             await asyncio.gather(*tasks, return_exceptions=True)
         self.temp.cleanup()
 
-    def test_policy_accepts_only_boolean_true_for_verification(self):
-        for verified in [False, "false", "true", 1, [], {}]:
-            with self.subTest(verified=verified):
-                payload = {"success": True, "package": PACKAGE, "state": "suspended", "verified": verified}
-                result = self.plugin._parse_policy_result(PACKAGE, "disable", {"success": True, "ai_response": json.dumps(payload)})
-                self.assertFalse(result["success"])
-        payload["verified"] = True
-        self.assertTrue(self.plugin._parse_policy_result(PACKAGE, "disable", {"success": True, "ai_response": json.dumps(payload)})["success"])
-
     async def test_cancelled_policy_keeps_durable_deadline_and_restore_task(self):
         accepted = asyncio.Event()
 
@@ -369,13 +360,6 @@ class PolicyAndTextTests(unittest.IsolatedAsyncioTestCase):
         argv = self.plugin._run.await_args.args
         remote = " ".join(argv[argv.index("shell")+1:])
         self.assertEqual(shlex.split(remote), ["input", "text", text.replace(" ", "%s")])
-
-    async def test_operit_verified_task_never_falls_back_to_adb(self):
-        self.plugin.config["control_backend"] = "operit"
-        self.plugin._execute = AsyncMock()
-        result = await self.plugin._task_act("home", {})
-        self.assertEqual(result["error_code"], "unsupported_task_backend")
-        self.plugin._execute.assert_not_awaited()
 
     def test_negation_and_ordinary_chat_do_not_change_guard_state(self):
         for text in ["不要解除限制", "能不能解除限制？", "他说要解除限制", "我没有要求恢复应用"]:
@@ -461,11 +445,3 @@ class PluginBoundaryTests(unittest.IsolatedAsyncioTestCase):
         result = json.loads(await self.plugin.phone_reminder(event, action="list"))
         self.assertFalse(result["success"])
         self.assertNotIn("private synthetic note", json.dumps(result))
-
-    async def test_group_cannot_read_operit_results_without_explicit_scope(self):
-        self.plugin._operit_tasks["synthetic"] = {"owner": "user", "status": "completed",
-                                                   "result": {"ai_response": "private synthetic output"}}
-        event = types.SimpleNamespace(unified_msg_origin="test:GroupMessage:group", get_sender_id=lambda: "user")
-        result = json.loads(await self.plugin.operit_task_status(event, task_id="synthetic"))
-        self.assertFalse(result["success"])
-        self.assertNotIn("private synthetic output", json.dumps(result))

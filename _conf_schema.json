@@ -24,25 +24,10 @@
     "default": "auto",
     "description": "Health source: auto prefers fresh Health Connect summaries, otherwise health_db; health_connect and health_db force one source. Sources are never added together."
   },
-  "operit_base_url": {
-    "type": "text",
-    "default": "http://127.0.0.1:8094",
-    "description": "Phone Operit external HTTP base URL"
-  },
-  "operit_token": {
-    "type": "text",
-    "default": "",
-    "description": "Bearer token for Operit external HTTP service"
-  },
-  "operit_timeout_seconds": {
-    "type": "int",
-    "default": 120,
-    "description": "Operit task timeout"
-  },
   "control_backend": {
     "type": "text",
-    "default": "operit",
-    "description": "Product mode: app = AstrBot Phone Agent App own frontend with structured Shizuku commands; operit = OperitAI natural-language bridge. Legacy aliases phone_buddy and operitai are accepted. adb is diagnostic-only."
+    "default": "app",
+    "description": "Product mode: app = AstrBot Phone Agent App own frontend with structured Shizuku commands. adb is diagnostic-only."
   },
   "app_shared_token": {
     "type": "text",
@@ -112,7 +97,7 @@
   "relay_base_url": {
     "type": "text",
     "default": "",
-    "description": "Public relay base URL (deploy/relay) used when Operit over Tailscale is unreachable, e.g. http://[240e:...]:8888/phone-relay"
+    "description": "Public relay base URL (deploy/relay) used when direct LAN/Tailscale delivery to the phone app is unreachable, e.g. http://[240e:...]:8888/phone-relay"
   },
   "relay_token": {
     "type": "text",
@@ -124,25 +109,15 @@
     "default": false,
     "description": "Enable phone_health tool and /health route (requires a readable health database)"
   },
-  "max_background_tasks": {
-    "type": "int",
-    "default": 2,
-    "description": "Maximum concurrent background Operit tasks"
-  },
-  "tasks_path": {
-    "type": "text",
-    "default": "data/plugin_data/astrbot_plugin_phone_agent/phone_agent_tasks.json",
-    "description": "Persistent metadata file for background Operit tasks"
-  },
   "enable_observe_tool": {
     "type": "bool",
     "default": false,
-    "description": "Enable phone_observe, which asks Operit to inspect the current app and screen"
+    "description": "Enable phone_observe, which reads the current app and screen through the phone app"
   },
   "enable_usage_tool": {
     "type": "bool",
     "default": false,
-    "description": "Enable phone_usage tool (reads Android app usage through Operit)"
+    "description": "Enable phone_usage tool (reads Android app usage through the phone app)"
   },
   "enable_location_tool": {
     "type": "bool",
@@ -278,6 +253,11 @@
     "type": "bool",
     "default": false,
     "description": "Execute granted phone tasks instead of only dry-running them. Keep false until the dry-run history looks right."
+  },
+  "allow_legacy_direct_phone_action": {
+    "type": "bool",
+    "default": false,
+    "description": "Legacy escape hatch: let phone_action run state-changing actions directly without a user-approved proposal. Only applies to the ADB diagnostic backend; the Personal phone never accepts remote-control actions and Bot phones are driven by approved UI tasks."
   },
   "enable_ui_tasks": {
     "type": "bool",

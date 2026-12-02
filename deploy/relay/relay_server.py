@@ -8,6 +8,7 @@ never loses pending work.
 """
 from __future__ import annotations
 
+import copy
 import json
 import math
 import os
@@ -54,12 +55,13 @@ _rate_lock = threading.Lock()
 _rate_buckets: dict[tuple[str, str], deque[float]] = {}
 
 
-def _persist() -> None:
+def _persist(state: dict | None = None) -> None:
+    target_state = _state if state is None else state
     STATE_PATH.parent.mkdir(parents=True, exist_ok=True)
     tmp = STATE_PATH.with_name(STATE_PATH.name + "." + uuid.uuid4().hex + ".tmp")
     try:
         with tmp.open("w", encoding="utf-8") as handle:
-            json.dump(_state, handle, ensure_ascii=False, allow_nan=False)
+            json.dump(target_state, handle, ensure_ascii=False, allow_nan=False)
             handle.flush()
             os.fsync(handle.fileno())
         os.replace(tmp, STATE_PATH)
@@ -86,11 +88,11 @@ def _load() -> None:
                     if (not isinstance(task, dict) or not isinstance(task.get("id"), str)
                             or not task["id"] or not isinstance(task.get("message"), str)
                             or not isinstance(task.get("status"), str)
-                            or task.get("status") not in {"pending", "claimed", "running", "done", "expired"}
+                            or task.get("status") not in {"pending", "claimed", "running", "done", "expired", "unknown"}
                             or not timestamp(task.get("created_at"))):
                         continue
                     if task.get("status") in {"claimed", "running"} and not timestamp(task.get("claimed_at")):
-                        task["status"] = "pending"
+                        task["status"] = "pending" if _replay_safe(task) else "unknown"
                         task.pop("claimed_at", None)
                         task.pop("device_id", None)
                     tasks.append(task)
@@ -112,18 +114,18 @@ def _replay_safe(task: dict) -> bool:
             and command.get("schema_version") == 1 and bool(command.get("command_id")))
 
 
-def _gc_locked(now: float) -> bool:
+def _gc_locked(now: float, state: dict | None = None) -> bool:
+    target_state = _state if state is None else state
     changed = False
-    for task in _state["tasks"]:
+    for task in target_state["tasks"]:
         # Claims created by older relay versions have no owner. Reset them so
         # strict device mode never leaves an uncompletable task behind.
         if task.get("status") == "claimed" and REQUIRE_DEVICE_ID and not task.get("device_id"):
-            task["status"] = "pending"
+            task["status"] = "pending" if _replay_safe(task) else "unknown"
             task.pop("claimed_at", None)
             changed = True
         if task.get("status") in {"claimed", "running"} and now - task.get("claimed_at", task.get("created_at", now)) >= CLAIM_LEASE_SECONDS:
             # Structured App commands have durable command-id deduplication.
-            # Operit natural-language tasks do not: replay could repeat effects.
             task["status"] = "pending" if _replay_safe(task) else "unknown"
             task.pop("claimed_at", None)
             task.pop("device_id", None)
@@ -132,26 +134,35 @@ def _gc_locked(now: float) -> bool:
             task["status"] = "expired"
             task["expired_at"] = now
             changed = True
-    old_tasks, old_results = len(_state["tasks"]), len(_state["results"])
-    _state["tasks"] = [
-        t for t in _state["tasks"]
+    old_tasks, old_results = len(target_state["tasks"]), len(target_state["results"])
+    target_state["tasks"] = [
+        t for t in target_state["tasks"]
         if now - t.get("created_at", 0) < TASK_TTL_SECONDS
     ]
-    _state["results"] = {
-        k: v for k, v in _state["results"].items()
+    target_state["results"] = {
+        k: v for k, v in target_state["results"].items()
         if now - v.get("finished_at", 0) < RESULT_TTL_SECONDS
     }
-    return changed or len(_state["tasks"]) != old_tasks or len(_state["results"]) != old_results
+    return changed or len(target_state["tasks"]) != old_tasks or len(target_state["results"]) != old_results
 
 
 def push_task(payload: dict) -> dict:
+    global _state
     target = payload.get("target_device_id")
     if target is not None and (not isinstance(target, str) or not re.fullmatch(r"[A-Za-z0-9._-]{1,128}", target)):
         raise ValueError("invalid target_device_id")
+    idem_key = payload.get("idempotency_key")
+    if idem_key is not None and (not isinstance(idem_key, str) or not re.fullmatch(r"[A-Za-z0-9._:-]{1,128}", idem_key)):
+        raise ValueError("invalid idempotency_key")
     now = time.time()
     with _lock:
-        _gc_locked(now)
-        if sum(t.get("status") in {"pending", "claimed", "running"} for t in _state["tasks"]) >= MAX_TASKS:
+        candidate = copy.deepcopy(_state)
+        _gc_locked(now, candidate)
+        if idem_key:
+            existing = next((t for t in candidate["tasks"] if t.get("idempotency_key") == idem_key), None)
+            if existing is not None:
+                return dict(existing)
+        if sum(t.get("status") in {"pending", "claimed", "running"} for t in candidate["tasks"]) >= MAX_TASKS:
             raise OverflowError("pending task queue is full")
         task_id = uuid.uuid4().hex[:12]
         task = {
@@ -162,18 +173,23 @@ def push_task(payload: dict) -> dict:
         }
         if target:
             task["target_device_id"] = target
-        _state["tasks"].append(task)
-        _persist()
+        if idem_key:
+            task["idempotency_key"] = idem_key
+        candidate["tasks"].append(task)
+        _persist(candidate)
+        _state = candidate
         return dict(task)
 
 
 def poll_task(device_id: str | None = None, *, targeted_only: bool = False) -> dict | None:
+    global _state
     if targeted_only and not device_id:
         raise ValueError("device_id required for targeted polling")
     now = time.time()
     with _lock:
-        changed = _gc_locked(now)
-        for task in _state["tasks"]:
+        candidate = copy.deepcopy(_state)
+        changed = _gc_locked(now, candidate)
+        for task in candidate["tasks"]:
             if task["status"] != "pending":
                 continue
             if targeted_only and task.get("target_device_id") != device_id:
@@ -184,25 +200,43 @@ def poll_task(device_id: str | None = None, *, targeted_only: bool = False) -> d
             task["claimed_at"] = now
             if device_id:
                 task["device_id"] = device_id
-            _persist()
+            _persist(candidate)
+            _state = candidate
             return dict(task)
         if changed:
-            _persist()
+            _persist(candidate)
+            _state = candidate
     return None
 
 
 def submit_result(task_id: str, success: bool, ai_response: str, error: str = "", device_id: str | None = None) -> bool:
+    global _state
     now = time.time()
     with _lock:
-        if _gc_locked(now):
-            _persist()
-        task = next((t for t in _state["tasks"] if t["id"] == task_id), None)
-        if task is None or task["status"] not in {"claimed", "running"}:
+        candidate = copy.deepcopy(_state)
+        changed = _gc_locked(now, candidate)
+        task = next((t for t in candidate["tasks"] if t["id"] == task_id), None)
+        if task is None:
+            if changed:
+                _persist(candidate)
+                _state = candidate
+            return False
+        if task["status"] == "done" and task_id in candidate["results"]:
+            if not task.get("device_id") or task.get("device_id") == device_id:
+                if changed:
+                    _persist(candidate)
+                    _state = candidate
+                return True
+            return False
+        if task["status"] not in {"claimed", "running"}:
+            if changed:
+                _persist(candidate)
+                _state = candidate
             return False
         if task.get("device_id") and task.get("device_id") != device_id:
             return False
         task["status"] = "done"
-        _state["results"][task_id] = {
+        candidate["results"][task_id] = {
             "task_id": task_id,
             "message": task["message"],
             "success": bool(success),
@@ -210,22 +244,28 @@ def submit_result(task_id: str, success: bool, ai_response: str, error: str = ""
             "error": str(error)[:500],
             "finished_at": now,
         }
-        _persist()
+        _persist(candidate)
+        _state = candidate
         return True
 
 
 def renew_task(task_id: str, device_id: str | None = None) -> bool:
+    global _state
     now = time.time()
     with _lock:
-        if _gc_locked(now):
-            _persist()
-        task = next((t for t in _state["tasks"] if t["id"] == task_id), None)
+        candidate = copy.deepcopy(_state)
+        changed = _gc_locked(now, candidate)
+        task = next((t for t in candidate["tasks"] if t["id"] == task_id), None)
         if task is None or task.get("status") not in {"claimed", "running"}:
+            if changed:
+                _persist(candidate)
+                _state = candidate
             return False
         if task.get("device_id") and task.get("device_id") != device_id:
             return False
         task["claimed_at"] = now
-        _persist()
+        _persist(candidate)
+        _state = candidate
         return True
 
 
@@ -336,7 +376,11 @@ class RelayHandler(BaseHTTPRequestHandler):
             if (REQUIRE_DEVICE_ID or targeted_only) and not device_id:
                 self._reply(400, {"success": False, "error": "device_id required"})
                 return
-            task = poll_task(device_id, targeted_only=targeted_only)
+            try:
+                task = poll_task(device_id, targeted_only=targeted_only)
+            except OSError:
+                self._reply(503, {"success": False, "error": "relay storage unavailable"})
+                return
             self._reply(200, {"success": True, "task": task})
             return
         if path.startswith("/result/"):
@@ -387,8 +431,8 @@ class RelayHandler(BaseHTTPRequestHandler):
             except ValueError as exc:
                 self._reply(400, {"success": False, "error": str(exc)})
                 return
-            except OverflowError as exc:
-                self._reply(503, {"success": False, "error": str(exc)})
+            except (OverflowError, OSError) as exc:
+                self._reply(503, {"success": False, "error": str(exc) if isinstance(exc, OverflowError) else "relay storage unavailable"})
                 return
             self._reply(200, {"success": True, "task_id": task["id"]})
             return
@@ -400,13 +444,18 @@ class RelayHandler(BaseHTTPRequestHandler):
             device_id = self._require_device()
             if REQUIRE_DEVICE_ID and device_id is None:
                 return
-            if not task_id or not submit_result(
-                task_id,
-                bool(payload.get("success")),
-                str(payload.get("ai_response", "")),
-                str(payload.get("error", "")),
-                device_id,
-            ):
+            try:
+                ok = bool(task_id) and submit_result(
+                    task_id,
+                    bool(payload.get("success")),
+                    str(payload.get("ai_response", "")),
+                    str(payload.get("error", "")),
+                    device_id,
+                )
+            except OSError:
+                self._reply(503, {"success": False, "error": "relay storage unavailable"})
+                return
+            if not ok:
                 self._reply(403, {"success": False, "error": "task not found or owned by another device"})
                 return
             self._reply(200, {"success": True})
@@ -416,7 +465,12 @@ class RelayHandler(BaseHTTPRequestHandler):
             device_id = self._require_device()
             if REQUIRE_DEVICE_ID and device_id is None:
                 return
-            if not task_id or not renew_task(task_id, device_id):
+            try:
+                ok = bool(task_id) and renew_task(task_id, device_id)
+            except OSError:
+                self._reply(503, {"success": False, "error": "relay storage unavailable"})
+                return
+            if not ok:
                 self._reply(403, {"success": False, "error": "task not found, not claimable, or owned by another device"})
                 return
             self._reply(200, {"success": True})

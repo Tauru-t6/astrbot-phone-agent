@@ -147,7 +147,7 @@ class LocationRouteTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(response.status_code, 200)
         self.assertEqual((await response.get_json())["map"]["status"], "ready")
 
-    async def test_app_location_response_has_the_same_contract_as_operit(self):
+    async def test_app_location_response_contract(self):
         value = fix()
         with patch.object(self.plugin.device_app, "execute", return_value={"success": True, "output": value}) as execute:
             response = await self.client.get("/astrbot_plugin_phone_agent/location?timeout=7")
@@ -156,11 +156,8 @@ class LocationRouteTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(data["location"]["coord_type"], "wgs84")
         self.assertEqual(data["map_handoff"]["status"], "conversion_required")
         self.assertEqual(execute.call_args.args[1]["timeout_seconds"], 7)
-        operit = self.plugin._parse_location_result({"success": True, "ai_response": json.dumps(value)})
-        self.assertEqual(operit["location"]["latitude"], data["location"]["latitude"])
-        self.assertEqual(operit["map_handoff"]["status"], data["map_handoff"]["status"])
 
-    async def test_operit_cannot_hide_a_failed_fix_inside_successful_chat(self):
-        result = self.plugin._parse_location_result({"success": True, "ai_response": json.dumps(fix(success=False))})
+    async def test_app_location_cannot_hide_a_failed_fix(self):
+        result = self.plugin._app_location_result({"success": True, "output": fix(success=False)})
         self.assertFalse(result["success"])
         self.assertNotIn("map_handoff", result)

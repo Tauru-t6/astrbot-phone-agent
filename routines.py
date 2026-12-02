@@ -327,8 +327,11 @@ class RoutinesMixin:
                 lines.append(f"{index}. {title[:300]}" + (" · " + detail if detail else ""))
         lines.append("运行记录：" + run.run_id)
         try:
-            await asyncio.wait_for(self.context.send_message(session, MessageChain().message("\n".join(lines))), timeout=20)
-            self._audit("task_schedule_notified", schedule_id=row["schedule_id"], run_id=run.run_id)
+            outcome = await asyncio.wait_for(self.context.send_message(session, MessageChain().message("\n".join(lines))), timeout=20)
+            if outcome is False:
+                self._audit("task_schedule_notification_failed", schedule_id=row["schedule_id"], run_id=run.run_id)
+            else:
+                self._audit("task_schedule_notified", schedule_id=row["schedule_id"], run_id=run.run_id)
         except asyncio.CancelledError: raise
         except Exception:
             self._audit("task_schedule_notification_failed", schedule_id=row["schedule_id"], run_id=run.run_id)

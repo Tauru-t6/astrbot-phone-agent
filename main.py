@@ -11,7 +11,6 @@ import os
 import re
 import secrets
 import shlex
-import socket
 import sqlite3
 import tempfile
 import time
@@ -47,6 +46,7 @@ try:
     from .device_app import (
         COMMAND_ACTIONS,
         DANGEROUS_ACTIONS,
+        PERSONAL_ALLOWED_ACTIONS,
         MAX_SCREENSHOT_BYTES,
         MAX_SCREENSHOT_BASE64_CHARS,
         DeviceAppBackend,
@@ -56,6 +56,7 @@ except ImportError:  # pragma: no cover - direct-module test harness
     from device_app import (
         COMMAND_ACTIONS,
         DANGEROUS_ACTIONS,
+        PERSONAL_ALLOWED_ACTIONS,
         MAX_SCREENSHOT_BYTES,
         MAX_SCREENSHOT_BASE64_CHARS,
         DeviceAppBackend,
@@ -122,7 +123,6 @@ ALLOWED_ACTIONS = {
     "home",
     "lock_screen",
     "wake_screen",
-    "trigger_workflow",
     "status",
     "foreground_app",
     "suspend_app",
@@ -138,7 +138,6 @@ POLICY_ACTIONS = {"disable", "enable", "suspend", "unsuspend"}
 PROTECTED_POLICY_PACKAGES = frozenset({
     "com.android.settings",
     "com.android.systemui",
-    "com.ai.assistance.operit",
     "com.tauru.astrbotphoneagent",
 })
 
@@ -208,23 +207,6 @@ def _cn_number(value: int) -> str:
     return head + "十" + (_CN_DIGITS[ones] if ones else "")
 
 
-def _first_json_object(value: Any) -> dict[str, Any] | None:
-    """Extract the first JSON object without trusting surrounding model text."""
-
-    text = re.sub(r"<meta[\s\S]*?</meta>", "", str(value or ""), flags=re.I).strip()
-    decoder = json.JSONDecoder()
-    for index, char in enumerate(text):
-        if char != "{":
-            continue
-        try:
-            parsed, _ = decoder.raw_decode(text[index:])
-        except json.JSONDecodeError:
-            continue
-        if isinstance(parsed, dict):
-            return parsed
-    return None
-
-
 def _tolerate_nested_args(handler):
     """Unwrap tool arguments that some models nest under an extra 'arguments' key."""
 
@@ -291,10 +273,6 @@ class PhoneAgentPlugin(RoutinesMixin, PairingMixin, CareSchedulerMixin, Star):
         self._manual_guard_until: datetime | None = None
         self._manual_guard_packages: set[str] | None = None
         self._manual_guard_exempt: set[str] = set()
-        self._operit_tasks: dict[str, dict[str, Any]] = {}
-        self._operit_task_handles: dict[str, asyncio.Task[Any]] = {}
-        self._max_background_tasks = 2
-        self._load_operit_tasks()
         self._reminder_tasks: dict[str, asyncio.Task[Any]] = {}
         self._reminders: dict[str, dict[str, Any]] = {}
         self._reminder_requests: dict[str, dict[str, Any]] = {}
@@ -397,7 +375,7 @@ class PhoneAgentPlugin(RoutinesMixin, PairingMixin, CareSchedulerMixin, Star):
             for lease in leases.values()
             if lease.task is not None
         ]
-        tasks = [*self._reminder_tasks.values(), *lease_tasks, *self._operit_task_handles.values()]
+        tasks = [*self._reminder_tasks.values(), *lease_tasks]
         for item in tasks:
             item.cancel()
         if tasks:
@@ -453,16 +431,12 @@ class PhoneAgentPlugin(RoutinesMixin, PairingMixin, CareSchedulerMixin, Star):
             ("/status", self._web_status, ["GET"], "Phone Agent status"),
             ("/config", self._web_get_config, ["GET"], "Phone Agent configuration"),
             ("/config", self._web_save_config, ["POST"], "Save Phone Agent configuration"),
-            ("/test_operit", self._web_test_operit, ["POST"], "Test Operit connection"),
             ("/test_backend", self._web_test_backend, ["POST"], "Test the selected phone backend"),
             ("/app_policy", self._web_app_policy, ["POST"], "Apply an on-demand app policy", "policy_tools"),
             ("/sleep_mode", self._web_sleep_mode, ["POST"], "Control temporary sleep mode", "policy_tools"),
             ("/location", self._web_location, ["GET"], "Read phone location on demand", "location_tool"),
             ("/map/status", self._web_map_status, ["GET"], "Inspect registered map tools without acquiring location", None),
             ("/health", self._web_health, ["GET"], "Read phone health summary", "health_tools"),
-            ("/tasks", self._web_tasks, ["GET"], "List Operit tasks", None),
-            ("/operit_task_cancel", self._web_operit_task_cancel, ["POST"], "Cancel an Operit task", None),
-            ("/operit_task_retry", self._web_operit_task_retry, ["POST"], "Retry an Operit task", None),
             ("/reminders", self._web_reminders, ["GET"], "List phone reminders", "reminder_tools"),
             ("/reminders", self._web_reminders, ["POST"], "Cancel a phone reminder", "reminder_tools"),
             ("/audit", self._web_audit, ["GET"], "List phone action audit", "audit_tool"),
@@ -519,15 +493,14 @@ class PhoneAgentPlugin(RoutinesMixin, PairingMixin, CareSchedulerMixin, Star):
 
     def _web_config_view(self) -> dict[str, Any]:
         keys = (
-            "enabled", "control_backend", "operit_base_url", "allowed_user_ids",
+            "enabled", "control_backend", "allowed_user_ids",
             "use_private_companion_auth", "app_aliases_json", "sleep_guard_packages",
-            "sleep_guard_exempt_apps", "operit_timeout_seconds", "max_background_tasks", "tasks_path",
+            "sleep_guard_exempt_apps",
             "app_command_timeout_seconds",
             "app_direct_urls",
         )
         result = {key: self.config.get(key) for key in keys}
         result["control_backend"] = self._control_backend()
-        result["operit_token_configured"] = bool(self._operit_token())
         result["app_shared_token_configured"] = bool(self.device_app.shared_token())
         result["sleep_guard_mode"] = "on_demand"
         return result
@@ -542,11 +515,11 @@ class PhoneAgentPlugin(RoutinesMixin, PairingMixin, CareSchedulerMixin, Star):
         if not isinstance(payload, dict) or not self._finite_json(payload):
             return jsonify({"success": False, "error": "JSON object required"}), 400
         bool_keys = {"enabled", "use_private_companion_auth"}
-        int_keys = {"operit_timeout_seconds", "max_background_tasks", "app_command_timeout_seconds"}
+        int_keys = {"app_command_timeout_seconds"}
         text_keys = {
-            "control_backend", "operit_base_url", "operit_token", "allowed_user_ids",
+            "control_backend", "allowed_user_ids",
             "app_aliases_json", "sleep_guard_packages", "sleep_guard_exempt_apps",
-            "tasks_path", "app_shared_token", "app_direct_urls",
+            "app_shared_token", "app_direct_urls",
         }
         updates: dict[str, Any] = {}
         for key, value in payload.items():
@@ -563,8 +536,8 @@ class PhoneAgentPlugin(RoutinesMixin, PairingMixin, CareSchedulerMixin, Star):
                     return jsonify({"success": False, "error": f"value too long: {key}"}), 400
                 if key == "control_backend":
                     value = self._normalize_backend(value)
-                    if value not in {"operit", "adb", "app"}:
-                        return jsonify({"success": False, "error": "control_backend must be operit, app or legacy adb"}), 400
+                    if value not in {"adb", "app"}:
+                        return jsonify({"success": False, "error": "control_backend must be app or legacy adb"}), 400
                 if key == "app_direct_urls" and any(not self.device_app.valid_base_url(url.strip()) for url in value.split(",") if url.strip()):
                     return jsonify({"success": False, "error": "app_direct_urls must contain comma-separated http(s) base URLs"}), 400
                 if key == "app_aliases_json" and value:
@@ -627,8 +600,8 @@ class PhoneAgentPlugin(RoutinesMixin, PairingMixin, CareSchedulerMixin, Star):
     async def _web_location(self):
         if not self._enabled():
             return jsonify({"success": False, "error": "phone agent disabled"})
-        if self._control_backend() != "app" and not self._operit_token():
-            return jsonify({"success": False, "error": "Operit HTTP token is not configured"})
+        if self._control_backend() != "app":
+            return jsonify({"success": False, "error": "location requires control_backend=app"})
         try:
             high_accuracy = str(request.args.get("high_accuracy", "false")).lower() in {"1", "true", "yes", "on"}
             include_address = str(request.args.get("include_address", "false")).lower() in {"1", "true", "yes", "on"}
@@ -636,21 +609,11 @@ class PhoneAgentPlugin(RoutinesMixin, PairingMixin, CareSchedulerMixin, Star):
         except (TypeError, ValueError):
             high_accuracy, include_address, timeout_seconds = False, False, 10
         try:
-            if self._control_backend() == "app":
-                result = await asyncio.to_thread(self.device_app.execute, "location", {
-                    "high_accuracy": high_accuracy, "include_address": include_address, "timeout_seconds": timeout_seconds})
-                return jsonify(self._app_location_result(result))
-            result = await asyncio.to_thread(self._operit_location_sync, high_accuracy, timeout_seconds, include_address)
-            return jsonify(result)
+            result = await asyncio.to_thread(self.device_app.execute, "location", {
+                "high_accuracy": high_accuracy, "include_address": include_address, "timeout_seconds": timeout_seconds})
+            return jsonify(self._app_location_result(result))
         except Exception:
             return jsonify({"success": False, "error": "定位请求失败，请检查手机连接后重试"}), 502
-
-    async def _web_test_operit(self):
-        try:
-            result = await asyncio.wait_for(asyncio.to_thread(self._operit_health_sync), timeout=10)
-        except asyncio.TimeoutError:
-            result = {"available": False, "error": "Operit health check timed out"}
-        return jsonify({"success": bool(result.get("available")), "operit": result})
 
     async def _web_test_backend(self):
         if not self._web_write_allowed() or not self._enabled():
@@ -658,8 +621,6 @@ class PhoneAgentPlugin(RoutinesMixin, PairingMixin, CareSchedulerMixin, Star):
         backend = self._control_backend()
         if backend == "app":
             result = await asyncio.to_thread(self.device_app.health)
-        elif backend == "operit":
-            result = await asyncio.to_thread(self._operit_health_sync)
         else:
             result = {"available": False, "error": "Legacy ADB diagnostics are available through phone tools"}
         return jsonify({"success": bool(result.get("available")), "backend": backend, "connection": result})
@@ -676,13 +637,6 @@ class PhoneAgentPlugin(RoutinesMixin, PairingMixin, CareSchedulerMixin, Star):
         device_app: dict[str, Any] | None = None
         if backend == "app":
             device_app = await asyncio.to_thread(self.device_app.health)
-        elif backend == "operit":
-            try:
-                operit = await asyncio.wait_for(asyncio.to_thread(self._operit_health_sync), timeout=3)
-            except asyncio.TimeoutError:
-                operit = {"available": False, "error": "Operit health check timed out"}
-        else:
-            operit = None
         if self._enabled() and self._feature("health_tools"):
             health = await asyncio.to_thread(self._read_health_db_sync, 1)
         if not self._enabled() or not self._feature("health_tools"):
@@ -695,7 +649,6 @@ class PhoneAgentPlugin(RoutinesMixin, PairingMixin, CareSchedulerMixin, Star):
             "control_backend": backend,
             "config": self._web_config_view(),
             "device_app": device_app,
-            "operit": None if backend == "app" else operit,
             "device_last_status": self.device_app.last_status(),
             "health": {
                 "source": health.get("source"),
@@ -713,7 +666,6 @@ class PhoneAgentPlugin(RoutinesMixin, PairingMixin, CareSchedulerMixin, Star):
             "care": self._care_status_snapshot(),
             # P1-E: latest runs so the dashboard can show what executed.
             "task_runs": self._task_runs.runs(limit=5),
-            "tasks": len(self._operit_tasks),
             "reminders": len(self._reminders),
         })
 
@@ -787,60 +739,6 @@ class PhoneAgentPlugin(RoutinesMixin, PairingMixin, CareSchedulerMixin, Star):
                 },
             })
         return jsonify({"success": True, "health": await asyncio.to_thread(self._read_health_db_sync, days)})
-
-    async def _web_tasks(self):
-        return jsonify({"success": True, "tasks": self._operit_tasks})
-
-    async def _web_operit_task_cancel(self):
-        if not self._enabled():
-            return jsonify({"success": False, "error": "phone agent disabled"}), 503
-        if not self._web_write_allowed():
-            return jsonify({"success": False, "error": "cross-origin write rejected"}), 403
-        payload = await request.get_json(silent=True)
-        task_id = _text((payload or {}).get("task_id"), 64) if isinstance(payload, dict) else ""
-        item = self._operit_tasks.get(task_id)
-        if not item:
-            return jsonify({"success": False, "error": "task not found"}), 404
-        item["status"] = "cancelled"
-        item["cancel_requested"] = True
-        item["cancel_note"] = "local wait cancelled; phone-side Operit request may still be running"
-        self._save_operit_tasks()
-        handle = self._operit_task_handles.get(task_id)
-        if handle is not None and handle is not asyncio.current_task():
-            handle.cancel()
-        self._audit("operit_task_cancelled", task_id=task_id, source="web")
-        return jsonify({"success": True, "task_id": task_id, "status": "cancelled"})
-
-    async def _web_operit_task_retry(self):
-        if not self._enabled():
-            return jsonify({"success": False, "error": "phone agent disabled"}), 503
-        if not self._web_write_allowed():
-            return jsonify({"success": False, "error": "cross-origin write rejected"}), 403
-        payload = await request.get_json(silent=True)
-        task_id = _text((payload or {}).get("task_id"), 64) if isinstance(payload, dict) else ""
-        item = self._operit_tasks.get(task_id)
-        if not item or not item.get("task"):
-            return jsonify({"success": False, "error": "task not found or not retryable",
-                            "error_code": "not_found"}), 404
-        retry_error = self._operit_retry_error(item)
-        if retry_error:
-            return jsonify({"success": False, "error": retry_error, "error_code": "retry_unavailable"}), 409
-        if self._task_requires_confirmation(str(item["task"])) and not item.get("confirmed"):
-            return jsonify({"success": False, "needs_confirmation": True,
-                            "error": "ask the user to confirm this task before retrying it",
-                            "error_code": "needs_confirmation"}), 409
-        new_id = uuid.uuid4().hex[:12]
-        self._operit_tasks[new_id] = {
-            "status": "queued", "task": item["task"], "confirmed": bool(item.get("confirmed")),
-            "created_at": datetime.now().isoformat(timespec="seconds"),
-            "retry_of": task_id, "owner": item.get("owner", ""),
-        }
-        self._save_operit_tasks()
-        self._operit_task_handles[new_id] = asyncio.create_task(
-            self._run_operit_background(new_id, item["task"], False, "WINDOW")
-        )
-        self._audit("operit_task_retried", task_id=new_id, retry_of=task_id, source="web")
-        return jsonify({"success": True, "accepted": True, "task_id": new_id, "retry_of": task_id})
 
     async def _web_reminders(self):
         if request.method == "POST":
@@ -986,6 +884,8 @@ class PhoneAgentPlugin(RoutinesMixin, PairingMixin, CareSchedulerMixin, Star):
         if action in {"ui_snapshot", "ui_action", "ui_visual_snapshot", "ui_visual_action"}:
             # Autonomous UI access always goes through a reviewed task scope.
             return jsonify({"success": False, "error_code": "ui_task_approval_required"}), 403
+        if backend is self.device_app and action not in PERSONAL_ALLOWED_ACTIONS:
+            return jsonify({"success": False, "error_code": "personal_action_not_allowed"}), 403
         if backend is not self.device_app:
             device = backend.binding()[0]
             if self._devices.role(device) != "bot" or not self._ui_app_supported(backend):
@@ -1184,7 +1084,7 @@ class PhoneAgentPlugin(RoutinesMixin, PairingMixin, CareSchedulerMixin, Star):
         if not goal or package not in self._ui_allowed_packages(): raise ValueError("invalid_ui_goal_or_package")
         if not backend or not backend.registration(): raise ValueError("unknown_device")
         role = self._devices.role(device_id)
-        if role not in {"personal", "bot"}: raise ValueError("device_role_required")
+        if role != "bot": raise ValueError("bot_device_required")
         if not self._ui_app_supported(backend):
             raise ValueError("app_upgrade_required")
         values = {}
@@ -1450,6 +1350,23 @@ class PhoneAgentPlugin(RoutinesMixin, PairingMixin, CareSchedulerMixin, Star):
         self._ui_handles[run.run_id] = asyncio.create_task(background())
         return {"success": True, "status": "running", "run": run.to_dict(), "approval": self._approval_public(approval.to_dict())}, 202
 
+    async def _send_proactive_message(self, session: str, text: str, timeout: float = 30.0) -> tuple[bool, str]:
+        """Send one proactive chat message and treat host False/timeout/exception as failure."""
+        try:
+            outcome = await asyncio.wait_for(
+                self.context.send_message(session, MessageChain().message(text)),
+                timeout=timeout,
+            )
+        except asyncio.TimeoutError:
+            return False, "delivery_timeout"
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            return False, _text(exc, 200) or type(exc).__name__
+        if outcome is False:
+            return False, "host_rejected_delivery"
+        return True, ""
+
     async def _notify_ui_result(self, run):
         scope = run.summary.get("ui_scope", {})
         session = run.summary.get("session_umo", "")
@@ -1464,11 +1381,11 @@ class PhoneAgentPlugin(RoutinesMixin, PairingMixin, CareSchedulerMixin, Star):
             for index, item in enumerate(data.get("items", [])[:10], 1):
                 rows.append(str(index) + ". " + " · ".join(str(item[key])[:512] for key in ("title", "author", "duration", "url") if item.get(key)))
             message += "\n" + "\n".join(rows)
-        try:
-            await asyncio.wait_for(self.context.send_message(session, MessageChain().message(message[:6500])), timeout=15)
+        ok, err = await self._send_proactive_message(session, message[:6500], timeout=15)
+        if ok:
             run.summary["result_delivered"] = True
-        except Exception:
-            run.summary["result_delivery_error"] = "delivery_unconfirmed"
+        else:
+            run.summary["result_delivery_error"] = err or "delivery_unconfirmed"
         self._task_runs.save()
 
     async def _web_app_care_preview(self):
@@ -2227,19 +2144,27 @@ class PhoneAgentPlugin(RoutinesMixin, PairingMixin, CareSchedulerMixin, Star):
             state["session"] = session
         return state
 
-    async def _night_guard_observe(self) -> dict[str, Any]:
+    async def _night_guard_observe(
+        self,
+        *,
+        force_probe: bool = False,
+        min_reported_at: float | None = None,
+    ) -> dict[str, Any]:
         """Fresh foreground state, or an explicit skip reason. Never guesses."""
         status = self.device_app.last_status()
         max_age = self._night_guard_int("night_guard_status_max_age_seconds", 90, 30, 600)
-        if isinstance(status, dict):
+        if not force_probe and isinstance(status, dict):
             reported_at = status.get("reported_at")
             # B04: reported_at is None when the phone clock was skewed or the
             # field was missing. That sample is NOT fresh — do not fall back
             # to received_at for freshness decisions.
             if reported_at is not None:
                 try:
-                    age = time.time() - float(reported_at)
+                    reported_ts = float(reported_at)
+                    age = time.time() - reported_ts
                     fresh = math.isfinite(age) and 0 <= age <= max_age
+                    if fresh and min_reported_at is not None:
+                        fresh = reported_ts > float(min_reported_at)
                 except (TypeError, ValueError):
                     fresh = False
             else:
@@ -2252,7 +2177,7 @@ class PhoneAgentPlugin(RoutinesMixin, PairingMixin, CareSchedulerMixin, Star):
                     "screen_interactive": status.get("screen_interactive"),
                     "reported_at": reported_at,
                 }
-        # No heartbeat yet or it went stale: probe the phone once.
+        # No heartbeat yet, stale, or forced post-deadline probe: probe the phone once.
         if self._control_backend() != "app":
             return {"fresh": False, "error": "night guard requires control_backend=app"}
         try:
@@ -2267,12 +2192,16 @@ class PhoneAgentPlugin(RoutinesMixin, PairingMixin, CareSchedulerMixin, Star):
         output = result.get("output")
         if not isinstance(output, dict):
             return {"fresh": False, "error": "phone returned no status payload"}
+        probe_reported_at = output.get("reported_at")
+        if probe_reported_at is None:
+            probe_reported_at = time.time()
         self.device_app.record_device_status(output.get("device") or output)
         return {
             "fresh": True,
             "foreground_package": _text(output.get("foreground_package"), 160),
             "shizuku_ready": bool(output.get("shizuku_ready")),
             "screen_interactive": output.get("screen_interactive"),
+            "reported_at": probe_reported_at,
         }
 
     def _night_guard_int(self, key: str, default: int, low: int, high: int) -> int:
@@ -2424,15 +2353,11 @@ class PhoneAgentPlugin(RoutinesMixin, PairingMixin, CareSchedulerMixin, Star):
                 app_name = alias
                 break
         text, source = await self._night_guard_warning_text(app_name, grace, session)
-        try:
-            await asyncio.wait_for(
-                self.context.send_message(session, MessageChain().message(text)),
-                timeout=30,
-            )
-        except Exception as exc:
-            state["last_error"] = _text(exc, 200)
+        ok, err = await self._send_proactive_message(session, text, timeout=30)
+        if not ok:
+            state["last_error"] = err
             self._save_night_guard_state()
-            self._audit("night_guard_warning_failed", user_id=user_id, error_type=type(exc).__name__)
+            self._audit("night_guard_warning_failed", user_id=user_id, error_type=err)
             return False
         now = time.time()
         state["warning_sent_at"] = now
@@ -2687,11 +2612,15 @@ class PhoneAgentPlugin(RoutinesMixin, PairingMixin, CareSchedulerMixin, Star):
             if not grace_passed:
                 self._save_night_guard_state()
                 return
-            # B04: require a sample newer than the grace deadline, not the
-            # same cached read. The observe above may have returned a stale
-            # cache; force a fresh probe and check its timestamp.
-            confirm = await self._night_guard_observe()
-            confirm_fg = confirm.get("foreground_package") if confirm.get("fresh") else None
+            # B04/R01: require a fresh post-deadline sample, never the same
+            # pre-deadline cached heartbeat.
+            confirm = await self._night_guard_observe(force_probe=True, min_reported_at=float(deadline))
+            confirm_reported = confirm.get("reported_at")
+            try:
+                post_deadline = confirm_reported is not None and math.isfinite(float(confirm_reported)) and float(confirm_reported) > float(deadline)
+            except (TypeError, ValueError):
+                post_deadline = False
+            confirm_fg = confirm.get("foreground_package") if (confirm.get("fresh") and post_deadline) else None
             if confirm_fg != hit:
                 state["last_error"] = "pre-suspend re-check did not confirm the same package"
                 self._save_night_guard_state()
@@ -2846,52 +2775,6 @@ class PhoneAgentPlugin(RoutinesMixin, PairingMixin, CareSchedulerMixin, Star):
 
     def _reminder_path(self) -> str:
         return str(self._plugin_data_path("reminders_path", "phone_agent_reminders.json"))
-
-    def _task_path(self) -> str:
-        return str(self._plugin_data_path("tasks_path", "phone_agent_tasks.json"))
-
-    def _operit_background_full(self) -> bool:
-        try:
-            limit = max(1, min(int(self.config.get("max_background_tasks", self._max_background_tasks)), 8))
-        except (TypeError, ValueError, OverflowError):
-            limit = self._max_background_tasks
-        return sum(item.get("status") in {"queued", "running"} for item in self._operit_tasks.values()) >= limit
-
-    def _operit_retry_error(self, item: dict[str, Any]) -> str:
-        if self._control_backend() != "operit":
-            return "Operit retries require control_backend=operit"
-        if item.get("status") not in {"failed", "cancelled", "interrupted"}:
-            return "only failed, cancelled or interrupted tasks can be retried"
-        if self._operit_background_full():
-            return "too many background phone tasks; wait for one to finish"
-        return ""
-
-    def _save_operit_tasks(self) -> None:
-        try:
-            items = list(self._operit_tasks.items())[-100:]
-            write_json_atomic(self._task_path(), dict(items))
-        except Exception as exc:
-            logger.debug("phone agent task save failed: %s", exc)
-
-    def _load_operit_tasks(self) -> None:
-        try:
-            path = Path(self._task_path())
-            if not path.exists():
-                return
-            values = json.loads(path.read_text(encoding="utf-8"))
-            if not isinstance(values, dict):
-                return
-            for task_id, item in list(values.items())[-100:]:
-                if not isinstance(item, dict) or not item.get("task"):
-                    continue
-                item = dict(item)
-                if item.get("status") in {"queued", "running"}:
-                    item["status"] = "interrupted"
-                    item["error"] = "AstrBot restarted before this background task finished"
-                item.pop("result", None)
-                self._operit_tasks[str(task_id)] = item
-        except (OSError, ValueError, TypeError, json.JSONDecodeError):
-            logger.warning("phone agent task file is invalid; ignoring it")
 
     def _policy_state_path(self) -> str:
         return str(self._plugin_data_path("policy_state_path", "phone_agent_policies.json"))
@@ -3162,8 +3045,11 @@ class PhoneAgentPlugin(RoutinesMixin, PairingMixin, CareSchedulerMixin, Star):
                     if not expired and item.get("source", "chat") == "chat" and not item.get("chat_delivered"):
                         # Existing chat reminders retain their originating chat.
                         # App reminders deliberately have no chat session.
-                        await asyncio.wait_for(self.context.send_message(
-                            item["session"], MessageChain().message("提醒：" + str(item["text"]))), timeout=30)
+                        ok, err = await self._send_proactive_message(
+                            item["session"], "提醒：" + str(item["text"]), timeout=30
+                        )
+                        if not ok:
+                            raise RuntimeError(err or "reminder_delivery_failed")
                         item["chat_delivered"] = True
                     self._finish_reminder(reminder_id, "expired" if expired else "fired")
                     self._audit("reminder_expired" if expired else "reminder_sent", reminder_id=reminder_id)
@@ -3190,7 +3076,6 @@ class PhoneAgentPlugin(RoutinesMixin, PairingMixin, CareSchedulerMixin, Star):
             "抖音极速版": "com.ss.android.ugc.aweme.lite",
             "微信": "com.tencent.mm",
             "小米运动健康": "com.mi.health",
-            "operit": "com.ai.assistance.operit",
         }
         raw = self.config.get("app_aliases_json", "")
         try:
@@ -3205,18 +3090,6 @@ class PhoneAgentPlugin(RoutinesMixin, PairingMixin, CareSchedulerMixin, Star):
         text = _text(value, 160)
         return self._app_aliases().get(text.lower(), text)
 
-    def _operit_url(self) -> str:
-        return _text(self.config.get("operit_base_url"), 500).rstrip("/") or "http://127.0.0.1:8094"
-
-    def _operit_token(self) -> str:
-        return str(self.config.get("operit_token") or "").strip()
-
-    def _operit_timeout(self) -> float:
-        try:
-            return max(10.0, min(float(self.config.get("operit_timeout_seconds", 120)), 300.0))
-        except (TypeError, ValueError):
-            return 120.0
-
     @staticmethod
     def _normalize_backend(value: Any) -> str:
         value = _text(value, 30).lower()
@@ -3224,73 +3097,12 @@ class PhoneAgentPlugin(RoutinesMixin, PairingMixin, CareSchedulerMixin, Star):
             "phone_buddy": "app",
             "native_app": "app",
             "own_frontend": "app",
-            "operitai": "operit",
-            "operit_ai": "operit",
         }
         return aliases.get(value, value)
 
     def _control_backend(self) -> str:
         value = self._normalize_backend(self.config.get("control_backend"))
-        return value if value in {"operit", "adb", "app"} else "operit"
-
-    def _operit_action_prompt(self, action: str, kwargs: dict[str, Any]) -> str:
-        package = _text(kwargs.get("package"), 160)
-        if action == "status":
-            return "读取手机型号、在线状态和电池电量，只返回结果，不修改手机。"
-        if action == "foreground_app":
-            return "读取当前前台应用的包名和应用名称，只观察，不执行任何操作。"
-        if action == "screen_text":
-            return "读取当前屏幕可见文字和主要控件，只观察，不点击、不输入。"
-        if action == "open_app":
-            return f"打开 Android 应用 {package}。完成后告诉我结果。"
-        if action == "close_app":
-            return f"关闭 Android 应用 {package}。完成后告诉我结果。"
-        if action == "suspend_app":
-            return self._operit_policy_prompt(package, "disable")
-        if action == "unsuspend_app":
-            return self._operit_policy_prompt(package, "enable")
-        if action == "suspend_video_apps":
-            return "暂停配置中的所有视频应用，只操作视频应用。"
-        if action == "unsuspend_video_apps":
-            return "恢复配置中的所有视频应用，只操作视频应用。"
-        if action == "tap":
-            return f"点击屏幕坐标 ({kwargs.get('x')}, {kwargs.get('y')})，完成后告诉我结果。"
-        if action == "swipe":
-            return f"从 ({kwargs.get('x1')}, {kwargs.get('y1')}) 滑动到 ({kwargs.get('x2')}, {kwargs.get('y2')})，持续 {kwargs.get('duration_ms', 300)} 毫秒。"
-        if action == "input_text":
-            return f"在当前输入框输入以下文字，不要修改其它内容：{kwargs.get('text', '')}"
-        if action == "back":
-            return "执行一次返回操作。"
-        if action == "home":
-            return "回到手机桌面。"
-        if action == "lock_screen":
-            return "锁定手机屏幕。"
-        if action == "wake_screen":
-            return "唤醒手机屏幕。"
-        if action == "trigger_workflow":
-            return f"执行 Operit 工作流 {kwargs.get('workflow_action', '')}，参数为 {kwargs.get('extras_json', '{}')}。"
-        return "完成这个已授权的手机操作，并返回执行结果。"
-
-    @staticmethod
-    def _json_line_prompt(schema: str) -> str:
-        return (
-            "只输出一行严格 JSON，不要 Markdown、解释、代码块或其它文字。"
-            f"返回格式：{schema}"
-        )
-
-    def _operit_policy_prompt(self, package: str, action: str) -> str:
-        operation = "pm suspend --user 0" if action == "disable" else "pm unsuspend --user 0"
-        expected = "suspended" if action == "disable" else "unsuspended"
-        return (
-            f"使用 Shizuku 执行 `{operation} {package}`，只操作这个 Android 包名。"
-            "完成后必须用 Shizuku 检查该包的实际 suspended 状态；"
-            "如果无法执行、未改变、返回 no-op 或无法核验，都视为失败。"
-            + self._json_line_prompt(
-                '{"success":true|false,"package":"' + package
-                + '","state":"suspended|unsuspended|unknown","verified":true|false,"error":""}'
-            )
-            + f"成功条件：package 必须是 {package}、state 必须是 {expected}、verified 必须为 true。"
-        )
+        return value if value in {"adb", "app"} else "app"
 
     @staticmethod
     def _float_in_range(value: Any, low: float, high: float) -> float | None:
@@ -3310,95 +3122,7 @@ class PhoneAgentPlugin(RoutinesMixin, PairingMixin, CareSchedulerMixin, Star):
                 return True
             if text in {"0", "false", "no", "off"}:
                 return False
-        return default
-
-    def _parse_policy_result(self, package: str, action: str, raw: dict[str, Any]) -> dict[str, Any]:
-        payload = _first_json_object(raw.get("ai_response")) if raw.get("success") else None
-        expected = "suspended" if action == "disable" else "unsuspended"
-        received_package = _text(payload.get("package"), 160) if payload else ""
-        state = _text(payload.get("state"), 20).lower() if payload else "unknown"
-        verified = payload.get("verified") is True if payload else False
-        success = bool(payload and payload.get("success") is True and received_package == package and state == expected and verified)
-        error = _text(payload.get("error"), 240) if payload else "Operit did not return a verifiable policy JSON result"
-        if not success and not error:
-            error = "Phone did not confirm the requested app state"
-        return {
-            "success": success,
-            "backend": "operit",
-            "package": package,
-            "action": action,
-            "state": state,
-            "verified": verified,
-            "error": error if not success else "",
-        }
-
-    def _parse_location_result(self, raw: dict[str, Any]) -> dict[str, Any]:
-        payload = _first_json_object(raw.get("ai_response")) if raw.get("success") is True else None
-        if not payload:
-            return {"success": False, "backend": "operit", "error": "Operit did not return a location JSON result"}
-        return self._location_with_map_handoff(normalize_location(payload, "operit"))
-
-    def _operit_location_sync(self, high_accuracy: bool, timeout_seconds: int, include_address: bool) -> dict[str, Any]:
-        task = (
-            "在手机本机调用 Operit 系统定位工具 Tools.System.getLocation("
-            f"{str(bool(high_accuracy)).lower()}, {max(3, min(int(timeout_seconds), 30))}, {str(bool(include_address)).lower()})。"
-            "只读取这一次位置，不保存、不追踪、不打开地图。仅在 include_address=true 时允许系统地址解析；否则不发送给地图服务。"
-            "保留定位工具实际返回的坐标系和采集时间，不按地理范围猜测，不把请求完成时间当采集时间；未知字段填 null。定位失败时 success=false，不编造坐标。"
-            + self._json_line_prompt(
-                '{"success":true|false,"latitude":number|null,"longitude":number|null,"coord_type":"wgs84|gcj02|bd09ll|unknown","captured_at":unix_seconds|null,"age_seconds":number|null,"accuracy_m":number|null,"address":"","provider":""}'
-            )
-        )
-        return self._parse_location_result(self._operit_task_sync(task, False, "WINDOW"))
-
-    async def _operit_action(self, action: str, kwargs: dict[str, Any]) -> dict[str, Any]:
-        if self._control_backend() == "app":
-            args = {
-                key: value
-                for key, value in {
-                    "package": self._resolve_package(kwargs.get("package")),
-                    "x": kwargs.get("x"),
-                    "y": kwargs.get("y"),
-                    "x1": kwargs.get("x1"),
-                    "y1": kwargs.get("y1"),
-                    "x2": kwargs.get("x2"),
-                    "y2": kwargs.get("y2"),
-                    "text": kwargs.get("text"),
-                }.items()
-                if value is not None
-            }
-            if action in {"suspend_app", "unsuspend_app"}:
-                mapped = {
-                    "suspend_app": "suspend_app",
-                    "unsuspend_app": "unsuspend_app",
-                    "suspend_video_apps": "suspend_video_apps",
-                    "unsuspend_video_apps": "unsuspend_video_apps",
-                }.get(action, action)
-            else:
-                mapped = action
-            result = await asyncio.to_thread(self.device_app.execute, mapped, args)
-            result["action"] = action
-            result["backend"] = "app"
-            return result
-        health = await asyncio.to_thread(self._operit_health_sync)
-        if not health.get("available"):
-            return {"success": False, "action": action, "backend": "operit", "operit": health}
-        result = await asyncio.to_thread(
-            self._operit_task_sync,
-            self._operit_action_prompt(action, kwargs),
-            False,
-            "WINDOW",
-        )
-        if action in {"suspend_app", "unsuspend_app"}:
-            policy = self._parse_policy_result(
-                _text(kwargs.get("package"), 160),
-                "disable" if action == "suspend_app" else "enable",
-                result,
-            )
-            policy["legacy_action"] = action
-            return policy
-        result["action"] = action
-        result["backend"] = "operit"
-        return result
+            return default
 
     def _guard_packages(self) -> set[str]:
         raw = self.config.get("sleep_guard_packages", "tv.danmaku.bilibilihd,com.kuaishou.nebula,com.hihonor.youku.video")
@@ -3655,30 +3379,6 @@ class PhoneAgentPlugin(RoutinesMixin, PairingMixin, CareSchedulerMixin, Star):
             command = ("-s", serial, "shell", "input", "keyevent", "26")
         elif action == "wake_screen":
             command = ("-s", serial, "shell", "input", "keyevent", "224")
-        elif action == "trigger_workflow":
-            workflow_action = _text(kwargs.get("workflow_action"), 160)
-            if not re.fullmatch(r"[A-Za-z0-9_.-]+", workflow_action):
-                return {"success": False, "action": action, "error": "invalid workflow action"}
-            try:
-                extras = json.loads(str(kwargs.get("extras_json") or "{}"))
-            except json.JSONDecodeError:
-                return {"success": False, "action": action, "error": "extras_json must be a JSON object"}
-            if not isinstance(extras, dict) or len(extras) > 16:
-                return {"success": False, "action": action, "error": "extras_json must contain at most 16 fields"}
-            command_parts = [
-                "-s", serial, "shell", "am", "broadcast",
-                "-n", "com.ai.assistance.operit/.integrations.tasker.WorkflowTaskerReceiver",
-                "-a", workflow_action,
-            ]
-            for key, value in extras.items():
-                key_text = _text(key, 80)
-                value_text = _text(value, 500)
-                if not re.fullmatch(r"[A-Za-z0-9_.-]+", key_text) or not value_text:
-                    return {"success": False, "action": action, "error": "invalid workflow extra"}
-                # adb shell joins arguments into a device-side shell command.
-                # Keep workflow extras literal just like input_text above.
-                command_parts.extend(("--es", key_text, shlex.quote(value_text)))
-            command = tuple(command_parts)
         else:
             return {"success": False, "action": action, "error": "unsupported action"}
 
@@ -3919,102 +3619,6 @@ class PhoneAgentPlugin(RoutinesMixin, PairingMixin, CareSchedulerMixin, Star):
             "error": "queued via relay but the phone did not pick it up in time; it may still run later",
         }
 
-    def _operit_task_sync(self, task: str, show_floating: bool, initial_mode: str) -> dict[str, Any]:
-        token = self._operit_token()
-        if not token and not self._relay_enabled():
-            return {"success": False, "error": "Operit HTTP token is not configured"}
-        # Direct Operit first; if Tailscale is down, queue through the relay
-        # so the phone's polling workflow can pick the task up without a VPN.
-        if token:
-            direct = self._operit_task_direct(task, show_floating, initial_mode)
-            if direct.get("success") or not self._relay_enabled() or not direct.get("safe_to_retry"):
-                return direct
-            self._audit("relay_fallback", reason=_text(direct.get("error"), 180))
-        return self._relay_submit(task, self._operit_timeout())
-
-    def _operit_task_direct(self, task: str, show_floating: bool, initial_mode: str) -> dict[str, Any]:
-        token = self._operit_token()
-        if not token:
-            return {"success": False, "error": "Operit HTTP token is not configured"}
-        payload = json.dumps({
-            "message": task,
-            "response_mode": "sync",
-            "show_floating": show_floating,
-            "initial_mode": initial_mode if show_floating else None,
-            "return_tool_status": False,
-            "create_if_none": True,
-        }, ensure_ascii=False).encode("utf-8")
-        request = urllib.request.Request(
-            self._operit_url() + "/api/external-chat",
-            data=payload,
-            headers={
-                "Authorization": "Bearer " + token,
-                "Content-Type": "application/json; charset=utf-8",
-                "Accept": "application/json",
-            },
-            method="POST",
-        )
-        try:
-            with open_http(request, timeout=self._operit_timeout()) as response:
-                body = response.read(256 * 1024).decode("utf-8", errors="replace")
-            data = json.loads(body)
-            if isinstance(data, dict):
-                return {"success": bool(data.get("success")), "request_id": data.get("request_id"), "chat_id": data.get("chat_id"), "ai_response": str(data.get("ai_response") or "")[-6000:], "error": data.get("error")}
-            return {"success": False, "error": "Operit returned an invalid response"}
-        except urllib.error.HTTPError as exc:
-            return {"success": False, "error": f"Operit HTTP {exc.code}"}
-        except (urllib.error.URLError, TimeoutError, OSError) as exc:
-            reason = exc.reason if isinstance(exc, urllib.error.URLError) else exc
-            # Operit has no cross-route command-id deduplication. A timeout or
-            # disconnected response may follow an already executed side effect.
-            safe_to_retry = isinstance(reason, (ConnectionRefusedError, socket.gaierror))
-            return {"success": False, "error": f"Operit connection failed: {str(exc)[:180]}",
-                    "error_code": "connection_failed" if safe_to_retry else "execution_unknown",
-                    "safe_to_retry": safe_to_retry}
-        except json.JSONDecodeError:
-            return {"success": False, "error": "Operit returned non-JSON data"}
-
-    def _operit_health_sync(self) -> dict[str, Any]:
-        token = self._operit_token()
-        if not token:
-            return {"available": False, "error": "Operit HTTP token is not configured"}
-        request = urllib.request.Request(
-            self._operit_url() + "/api/health",
-            headers={"Authorization": "Bearer " + token},
-        )
-        try:
-            with open_http(request, timeout=8) as response:
-                data = json.loads(response.read(4096).decode("utf-8", errors="replace"))
-            return {"available": bool(data.get("enabled") and data.get("service_running")), "port": data.get("port"), "version": data.get("version_name")}
-        except urllib.error.HTTPError as exc:
-            return {"available": False, "error": f"Operit HTTP {exc.code}"}
-        except Exception as exc:
-            return {"available": False, "error": f"Operit unavailable: {str(exc)[:120]}"}
-
-    async def _run_operit_background(self, task_id: str, task: str, show_floating: bool, initial_mode: str) -> None:
-        self._operit_tasks[task_id]["status"] = "running"
-        self._save_operit_tasks()
-        try:
-            result = await asyncio.to_thread(self._operit_task_sync, task, show_floating, initial_mode)
-            if self._operit_tasks.get(task_id, {}).get("status") != "cancelled":
-                self._operit_tasks[task_id].update({"status": "completed" if result.get("success") else "failed", "result": result})
-        except asyncio.CancelledError:
-            self._operit_tasks.get(task_id, {}).update({"status": "cancelled"})
-        except Exception as exc:
-            self._operit_tasks.get(task_id, {}).update({"status": "failed", "result": {"success": False, "error": str(exc)[:200]}})
-        self._save_operit_tasks()
-        final = self._operit_tasks.get(task_id, {})
-        status = final.get("status")
-        if status in {"completed", "failed"}:
-            summary = _text((final.get("result") or {}).get("ai_response") or final.get("result", {}).get("error"), 200)
-            self.device_app.timeline_append(
-                "task_result",
-                "后台任务" + ("完成" if status == "completed" else "失败"),
-                summary or str(final.get("task"))[:120],
-                related_task_id=task_id,
-            )
-        self._audit("operit_task_finished", task_id=task_id, status=self._operit_tasks.get(task_id, {}).get("status"))
-
     @filter.llm_tool(name="phone_health")
     @_tolerate_nested_args
     @_feature_gate("phone_health")
@@ -4067,16 +3671,10 @@ class PhoneAgentPlugin(RoutinesMixin, PairingMixin, CareSchedulerMixin, Star):
             days = max(1, min(int(days or 1), 30))
         except (TypeError, ValueError):
             return json.dumps({"success": False, "error": "days must be an integer from 1 to 30"}, ensure_ascii=False)
-        if self._control_backend() == "app":
-            result = await asyncio.to_thread(self.device_app.execute, "usage_stats", {"days": days})
-            result["backend"] = "app"
-            return json.dumps(result, ensure_ascii=False)
-        health = await asyncio.to_thread(self._operit_health_sync)
-        if not health.get("available"):
-            return json.dumps({"success": False, "backend": "operit", "operit": health}, ensure_ascii=False)
-        task = f"读取手机最近 {days} 天的应用使用时长，按应用列出分钟数和总计。只读取，不打开、不关闭、不修改任何应用。"
-        result = await asyncio.to_thread(self._operit_task_sync, task, False, "WINDOW")
-        result["backend"] = "operit"
+        if self._control_backend() != "app":
+            return json.dumps({"success": False, "error": "phone_usage requires control_backend=app"}, ensure_ascii=False)
+        result = await asyncio.to_thread(self.device_app.execute, "usage_stats", {"days": days})
+        result["backend"] = "app"
         return json.dumps(result, ensure_ascii=False)
 
 
@@ -4085,7 +3683,7 @@ class PhoneAgentPlugin(RoutinesMixin, PairingMixin, CareSchedulerMixin, Star):
     @_feature_gate("phone_ui_task")
     async def phone_ui_task(
         self, event: AstrMessageEvent, goal: str = "", package: str = "",
-        device_role: str = "personal", device_id: str = "",
+        device_role: str = "bot", device_id: str = "",
         allowed_texts_json: str = "[]", success_texts_json: str = "[]",
         completion_mode: str = "visible_text", max_steps: int = 8,
         result_fields_json: str = "[]", result_count: int = 3, allow_vision: bool = False,
@@ -4114,8 +3712,8 @@ class PhoneAgentPlugin(RoutinesMixin, PairingMixin, CareSchedulerMixin, Star):
         if self._group_tool_blocked(event, "phone_ui_task"):
             return self._group_tool_error("phone_ui_task")
         if not device_id:
-            if not isinstance(device_role, str) or device_role not in {"personal", "bot"}:
-                return json.dumps({"success": False, "error_code": "invalid_device_role"})
+            if not isinstance(device_role, str) or device_role != "bot":
+                return json.dumps({"success": False, "error_code": "bot_device_required"})
             candidates = [row for row in self._devices.public() if row["role"] == device_role]
             if len(candidates) != 1:
                 return json.dumps({"success": False, "error_code": "device_not_registered", "device_role": device_role})
@@ -4345,144 +3943,6 @@ class PhoneAgentPlugin(RoutinesMixin, PairingMixin, CareSchedulerMixin, Star):
         records = await asyncio.to_thread(read_jsonl_tail, self._audit_path(), limit)
         return json.dumps({"success": True, "records": records}, ensure_ascii=False)
 
-    @filter.llm_tool(name="operit_task")
-    @_tolerate_nested_args
-    async def operit_task(
-        self,
-        event: AstrMessageEvent,
-        task: str = "",
-        show_floating: bool = True,
-        initial_mode: str = "WINDOW",
-        background: bool = False,
-        confirmed: bool = False,
-        **_kwargs: Any,
-    ) -> str:
-        """Delegate a natural-language UI task to the phone's Operit Agent.
-
-        This is the preferred and only normal route for phone UI or Shizuku
-        work. Do not use astrbot_execute_shell or construct ADB commands for
-        phone tasks; Operit owns the phone connection.
-
-        Use for screen-aware tasks such as opening an app, finding a contact,
-        typing a message, or tapping a button. Operit performs the visual
-        interaction through Shizuku; do not describe success until it responds.
-        Sending messages or other external side effects still require explicit
-        user intent.
-        Args:
-            task(string): Natural-language description of the phone task to execute on the device.
-            show_floating(boolean): Keep Operit's floating bubble visible during the task if true.
-            initial_mode(string): Operit observation mode, such as WINDOW.
-            background(boolean): Run the task in background if true.
-            confirmed(boolean): Set true only after the user explicitly confirmed a high-risk action.
-        """
-        if not self._enabled() or not self._authorized(event):
-            return json.dumps({"success": False, "error": "user is not authorized"}, ensure_ascii=False)
-        owner = self._event_owner(event)
-        task = str(task or "").strip()
-        if self._group_tool_blocked(event, "operit_task"):
-            return self._group_tool_error("operit_task")
-        if not task or len(task) > 2000:
-            return json.dumps({"success": False, "error": "task must contain 1-2000 characters"}, ensure_ascii=False)
-        confirmed = self._coerce_bool(confirmed)
-        if self._task_requires_confirmation(task) and not confirmed:
-            return json.dumps({"success": False, "needs_confirmation": True, "error": "This task has an external side effect; ask the user for confirmation first."}, ensure_ascii=False)
-        if self._control_backend() == "app":
-            # The device app executes a closed set of structured commands; it
-            # has no on-device agent to interpret free-form tasks. Point the
-            # LLM at phone_action instead of failing deep inside the call.
-            return json.dumps({
-                "success": False,
-                "backend": "app",
-                "error": "control_backend=app executes structured commands only; use phone_action for allowlisted actions instead of operit_task",
-            }, ensure_ascii=False)
-        health = await asyncio.to_thread(self._operit_health_sync)
-        if not health.get("available"):
-            return json.dumps({"success": False, "backend": "operit", "operit": health}, ensure_ascii=False)
-        initial_mode = _text(initial_mode, 30).upper()
-        if initial_mode not in {"WINDOW", "BALL", "VOICE_BALL", "FULLSCREEN", "RESULT_DISPLAY", "SCREEN_OCR"}:
-            initial_mode = "WINDOW"
-        if background:
-            if self._operit_background_full():
-                return json.dumps({"success": False, "error": "too many background phone tasks; wait for one to finish"}, ensure_ascii=False)
-            task_id = uuid.uuid4().hex[:12]
-            self._operit_tasks[task_id] = {"status": "queued", "task": task, "confirmed": bool(confirmed),
-                                          "created_at": datetime.now().isoformat(timespec="seconds"),
-                                          "owner": owner}
-            self._save_operit_tasks()
-            self._operit_task_handles[task_id] = asyncio.create_task(
-                self._run_operit_background(task_id, task, bool(show_floating), initial_mode)
-            )
-            self._audit("operit_task_started", task_id=task_id, background=True, task_length=len(task), owner=owner)
-            return json.dumps({"success": True, "accepted": True, "task_id": task_id, "status": "queued"}, ensure_ascii=False)
-        self._audit("operit_task_started", background=False, task_length=len(task))
-        result = await asyncio.to_thread(self._operit_task_sync, task, bool(show_floating), initial_mode)
-        return json.dumps(result, ensure_ascii=False)
-
-    def _task_requires_confirmation(self, task: str) -> bool:
-        return bool(re.search(r"(发消息|发送|私信|回复|评论|点赞|转发|删除|卸载|支付|付款|输入|填写|点击|点按|确认按钮|send|message|reply|comment|like|share|delete|uninstall|pay|type|tap|click)", task, re.I))
-
-    @filter.llm_tool(name="operit_task_status")
-    @_tolerate_nested_args
-    async def operit_task_status(self, event: AstrMessageEvent, task_id: str = "", **_kwargs: Any) -> str:
-        if not self._enabled() or not self._authorized(event):
-            return json.dumps({"success": False, "error": "user is not authorized"}, ensure_ascii=False)
-        if self._group_tool_blocked(event, "operit_task_status"):
-            return self._group_tool_error("operit_task_status")
-        owner = self._event_owner(event)
-        if task_id:
-            item = self._operit_tasks.get(task_id)
-            if not item or not self._owned_by(item, owner):
-                return json.dumps({"success": True, "task": {"status": "not_found"}}, ensure_ascii=False)
-            return json.dumps({"success": True, "task": item}, ensure_ascii=False)
-        return json.dumps({"success": True, "tasks": {
-            key: {"status": value.get("status"), "created_at": value.get("created_at")}
-            for key, value in self._operit_tasks.items()
-            if self._owned_by(value, owner)
-        }}, ensure_ascii=False)
-
-    @filter.llm_tool(name="operit_task_cancel")
-    @_tolerate_nested_args
-    async def operit_task_cancel(self, event: AstrMessageEvent, task_id: str = "", **_kwargs: Any) -> str:
-        if not self._enabled() or not self._authorized(event):
-            return json.dumps({"success": False, "error": "user is not authorized"}, ensure_ascii=False)
-        owner = self._event_owner(event)
-        item = self._operit_tasks.get(task_id)
-        if not item or not self._owned_by(item, owner):
-            return json.dumps({"success": False, "error": "task not found"}, ensure_ascii=False)
-        item["status"] = "cancelled"
-        item["cancel_requested"] = True
-        item["cancel_note"] = "local wait cancelled; phone-side Operit request may still be running"
-        self._save_operit_tasks()
-        handle = self._operit_task_handles.get(task_id)
-        if handle is not None and handle is not asyncio.current_task():
-            handle.cancel()
-        self._audit("operit_task_cancelled", task_id=task_id)
-        return json.dumps({"success": True, "task_id": task_id, "status": "cancelled"}, ensure_ascii=False)
-
-    @filter.llm_tool(name="operit_task_retry")
-    @_tolerate_nested_args
-    async def operit_task_retry(self, event: AstrMessageEvent, task_id: str = "", **_kwargs: Any) -> str:
-        if not self._enabled() or not self._authorized(event):
-            return json.dumps({"success": False, "error": "user is not authorized"}, ensure_ascii=False)
-        owner = self._event_owner(event)
-        item = self._operit_tasks.get(task_id)
-        if not item or not self._owned_by(item, owner) or not item.get("task"):
-            return json.dumps({"success": False, "error": "task not found or not retryable"}, ensure_ascii=False)
-        retry_error = self._operit_retry_error(item)
-        if retry_error:
-            return json.dumps({"success": False, "error": retry_error, "error_code": "retry_unavailable"}, ensure_ascii=False)
-        if self._task_requires_confirmation(str(item["task"])) and not item.get("confirmed"):
-            return json.dumps({"success": False, "needs_confirmation": True, "error": "Ask the user for confirmation before retrying this task."}, ensure_ascii=False)
-        new_id = uuid.uuid4().hex[:12]
-        self._operit_tasks[new_id] = {"status": "queued", "task": item["task"], "confirmed": bool(item.get("confirmed")),
-                                      "created_at": datetime.now().isoformat(timespec="seconds"),
-                                      "retry_of": task_id, "owner": item.get("owner") or owner}
-        self._save_operit_tasks()
-        self._operit_task_handles[new_id] = asyncio.create_task(
-            self._run_operit_background(new_id, item["task"], False, "WINDOW")
-        )
-        return json.dumps({"success": True, "accepted": True, "task_id": new_id, "retry_of": task_id}, ensure_ascii=False)
-
     @filter.llm_tool(name="phone_observe")
     @_tolerate_nested_args
     @_feature_gate("phone_observe")
@@ -4519,30 +3979,13 @@ class PhoneAgentPlugin(RoutinesMixin, PairingMixin, CareSchedulerMixin, Star):
                     },
                 }, ensure_ascii=False)
             return json.dumps({"success": False, "backend": "app", "error": _text(status.get("error"), 240)}, ensure_ascii=False)
-        if self._control_backend() == "operit":
-            health = await asyncio.to_thread(self._operit_health_sync)
-            if not health.get("available"):
-                return json.dumps({"success": False, "backend": "operit", "operit": health}, ensure_ascii=False)
-            result = await asyncio.to_thread(
-                self._operit_task_sync,
-                "观察当前手机：报告前台应用、电池电量和屏幕主要文字。只观察，不点击、不输入、不修改任何内容。",
-                False,
-                "WINDOW",
-            )
-            result["backend"] = "operit"
-            return json.dumps(result, ensure_ascii=False)
         async with self._lock:
             ready, detail = await self._ensure_device()
             if not ready:
-                # ADB can disappear when Android rotates its wireless-debugging
-                # port. Operit remains usable over its Tailscale HTTP service;
-                # expose that path so the LLM can continue with operit_task.
-                operit = await asyncio.to_thread(self._operit_health_sync)
                 return json.dumps({
-                    "success": bool(operit.get("available")),
+                    "success": False,
                     "adb": {"available": False, "error": detail},
-                    "operit": operit,
-                    "next_action": "use operit_task for screen-aware operations" if operit.get("available") else "enable Android wireless debugging",
+                    "next_action": "enable Android wireless debugging or switch control_backend to app",
                 }, ensure_ascii=False)
             foreground = await self._execute("foreground_app", {})
             screen = await self._execute("screen_text", {})
@@ -4616,26 +4059,15 @@ class PhoneAgentPlugin(RoutinesMixin, PairingMixin, CareSchedulerMixin, Star):
             include_address=include_address,
             timeout_seconds=timeout_seconds,
         )
-        if self._control_backend() == "app":
-            result = await asyncio.to_thread(
-                self.device_app.execute,
-                "location",
-                {"high_accuracy": high_accuracy, "include_address": include_address, "timeout_seconds": timeout_seconds},
-            )
-            result = self._app_location_result(result)
-            result["action"] = "location"
-            return json.dumps(result, ensure_ascii=False)
-        available = await asyncio.to_thread(self._operit_health_sync)
-        if not available.get("available"):
-            return json.dumps({"success": False, "backend": "operit", "operit": available}, ensure_ascii=False)
+        if self._control_backend() != "app":
+            return json.dumps({"success": False, "action": "location", "error": "phone_location requires control_backend=app"}, ensure_ascii=False)
         result = await asyncio.to_thread(
-            self._operit_location_sync,
-            high_accuracy,
-            timeout_seconds,
-            include_address,
+            self.device_app.execute,
+            "location",
+            {"high_accuracy": high_accuracy, "include_address": include_address, "timeout_seconds": timeout_seconds},
         )
+        result = self._app_location_result(result)
         result["action"] = "location"
-        result["backend"] = "operit"
         return json.dumps(result, ensure_ascii=False)
 
     def _propose_explicit_task(self, goal: str, action: str, args: dict[str, Any], event: Any = None) -> dict[str, Any]:
@@ -4763,17 +4195,17 @@ class PhoneAgentPlugin(RoutinesMixin, PairingMixin, CareSchedulerMixin, Star):
         y2: int = -1,
         duration_ms: int = 300,
         key_code: int = 0,
-        workflow_action: str = "",
-        extras_json: str = "{}",
-        confirmed: bool = False,
         **_kwargs: Any,
     ) -> str:
-        """Execute one allowlisted phone action through the selected backend.
+        """Execute one allowlisted phone action on the primary (Personal) phone.
 
-        App mode uses structured commands through Shizuku. Operit mode performs
-        screen-aware execution. ADB is legacy diagnostics only.
-        For phone requests, prefer this tool or operit_task over the generic
+        App mode uses structured commands through Shizuku; ADB is legacy
+        diagnostics only. For phone requests, prefer this tool over the generic
         astrbot_execute_shell tool.
+
+        The Personal phone only serves sensing, reminders and night-guard
+        suspend/unsuspend. Remote control and UI automation run on a Bot phone
+        through phone_ui_task, never through this tool.
 
         Use this only for explicit phone-control requests. Do not claim an action
         succeeded unless the returned success field is true.
@@ -4805,19 +4237,26 @@ class PhoneAgentPlugin(RoutinesMixin, PairingMixin, CareSchedulerMixin, Star):
                 return self._group_tool_error("phone_observe")
         if action in {"suspend_app", "unsuspend_app", "suspend_video_apps", "unsuspend_video_apps"} and not self._tool_enabled("phone_app_policy"):
             return json.dumps({"success": False, "error": "app policy actions are disabled; enable policy_tools in the plugin config"}, ensure_ascii=False)
-        if action == "trigger_workflow" and not self._coerce_bool(confirmed):
-            return json.dumps({"success": False, "needs_confirmation": True, "error": "Ask the user for confirmation before triggering an external workflow."}, ensure_ascii=False)
-        # With task execution enabled, anything that changes the phone must go
-        # through a proposal the user approves. Direct execution here used to
-        # hang for two minutes on an unreachable phone and left no approval
-        # record, so the request silently disappeared.
-        if (self._bool_config("enable_task_execute", False)
-                and action in {"open_app", "close_app", "suspend_app", "unsuspend_app",
-                               "suspend_video_apps", "unsuspend_video_apps",
-                               "tap", "long_press", "swipe", "scroll", "input_text",
-                               "key_event", "lock_screen", "wake_screen", "home", "back"}):
+        if self._control_backend() == "app" and action not in PERSONAL_ALLOWED_ACTIONS:
             return json.dumps({
                 "success": False,
+                "backend": "app",
+                "error_code": "personal_action_not_allowed",
+                "error": "Personal phone only allows sensing, reminders, and night-guard suspend/unsuspend; use phone_ui_task targeting a bot device for remote control.",
+            }, ensure_ascii=False)
+        # R03: Mutating actions never bypass user approval by default, even when
+        # enable_task_execute is false. Only an explicit legacy opt-in allows
+        # direct execution through phone_action.
+        mutating_actions = {
+            "open_app", "close_app", "suspend_app", "unsuspend_app",
+            "suspend_video_apps", "unsuspend_video_apps",
+            "tap", "long_press", "swipe", "scroll", "input_text",
+            "key_event", "lock_screen", "wake_screen", "home", "back",
+        }
+        if action in mutating_actions and not self._bool_config("allow_legacy_direct_phone_action", False):
+            return json.dumps({
+                "success": False,
+                "error_code": "approval_required",
                 "error": "use phone_task_propose instead: this action changes the phone and must be "
                          "approved by the user on the device or in chat",
                 "next_tool": "phone_task_propose",
@@ -4834,8 +4273,6 @@ class PhoneAgentPlugin(RoutinesMixin, PairingMixin, CareSchedulerMixin, Star):
             "y2": y2,
             "duration_ms": duration_ms,
             "key_code": key_code,
-            "workflow_action": workflow_action,
-            "extras_json": extras_json,
         }
         if action in {"suspend_app", "unsuspend_app"}:
             protected_error = self._protected_policy_error(kwargs["package"])
@@ -4847,9 +4284,6 @@ class PhoneAgentPlugin(RoutinesMixin, PairingMixin, CareSchedulerMixin, Star):
             return json.dumps(result, ensure_ascii=False)
         if action == "unsuspend_app":
             result = await self._execute_app_policy(kwargs["package"], "enable")
-            return json.dumps(result, ensure_ascii=False)
-        if self._control_backend() == "operit":
-            result = await self._operit_action(action, kwargs)
             return json.dumps(result, ensure_ascii=False)
         if self._control_backend() == "app":
             if action not in COMMAND_ACTIONS:
@@ -5162,17 +4596,6 @@ class PhoneAgentPlugin(RoutinesMixin, PairingMixin, CareSchedulerMixin, Star):
                 "verified": verified,
                 "error": _text(result.get("error"), 240) if not verified else "",
             }
-        if self._control_backend() == "operit":
-            available = await asyncio.to_thread(self._operit_health_sync)
-            if not available.get("available"):
-                return {"success": False, "action": normalized, "package": package, "backend": "operit", "operit": available}
-            raw = await asyncio.to_thread(
-                self._operit_task_sync,
-                self._operit_policy_prompt(package, normalized),
-                False,
-                "WINDOW",
-            )
-            return self._parse_policy_result(package, normalized, raw)
         async with self._lock:
             ready, detail = await self._ensure_device()
             if not ready:

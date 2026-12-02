@@ -269,24 +269,22 @@ class AppApiTests(unittest.IsolatedAsyncioTestCase):
         self.config["enabled"] = False
         self.assertEqual((await self.client.get("/astrbot_plugin_phone_agent/app/state")).status_code, 503)
 
-    async def test_app_action_never_uses_adb_and_operit_mode_uses_operit(self):
+    async def test_app_action_never_uses_adb_and_enforces_personal_scope(self):
         with patch.object(self.plugin, "_authorized", return_value=True), \
                 patch.object(self.plugin.device_app, "execute", return_value={"success": True}) as app_call, \
-                patch.object(self.plugin, "_ensure_device", side_effect=AssertionError("no ADB")), \
-                patch.object(self.plugin, "_operit_action", new=AsyncMock(return_value={"success": True})) as operit:
-            result = json.loads(await self.plugin.phone_action(object(), action="open_app", package="a.b"))
+                patch.object(self.plugin, "_ensure_device", side_effect=AssertionError("no ADB")):
+            # Sensing action on Personal executes via device_app, never ADB.
+            result = json.loads(await self.plugin.phone_action(object(), action="status"))
             self.assertTrue(result["success"])
             app_call.assert_called_once()
-            # UI automation is now part of the App command set.
-            result = json.loads(await self.plugin.phone_action(object(), action="tap", x=10, y=20))
-            self.assertTrue(result["success"])
-            self.assertEqual(app_call.call_args.args[0], "tap")
-            # Actions the App does not implement are still refused, not silently downgraded.
-            result = json.loads(await self.plugin.phone_action(object(), action="trigger_workflow", confirmed=True))
-            self.assertEqual(result["error_code"], "unsupported_action")
-            self.config["control_backend"] = "operit"
-            await self.plugin.phone_action(object(), action="tap")
-            operit.assert_awaited_once()
+            # Remote-control / UI actions are rejected on the Personal phone.
+            for action in ("open_app", "tap"):
+                result = json.loads(await self.plugin.phone_action(object(), action=action, package="a.b", x=10, y=20))
+                self.assertFalse(result["success"])
+                self.assertEqual(result["error_code"], "personal_action_not_allowed")
+            # Removed legacy workflow action is rejected as unsupported.
+            result = json.loads(await self.plugin.phone_action(object(), action="trigger_workflow"))
+            self.assertFalse(result["success"])
 
     async def test_notification_forwarding_dedupes_and_persists(self):
         self.config["enable_notification_tool"] = True
@@ -366,12 +364,12 @@ class AppApiTests(unittest.IsolatedAsyncioTestCase):
     async def test_device_command_enforces_switch_backend_and_feature_flags(self):
         with patch.object(self.plugin.device_app, "execute") as execute:
             self.config["enabled"] = False
-            self.assertEqual((await self.post("/device/command", {"action": "home"})).status_code, 503)
+            self.assertEqual((await self.post("/device/command", {"action": "status"})).status_code, 503)
             self.config["enabled"] = True
-            self.config["control_backend"] = "operit"
-            self.assertEqual((await self.post("/device/command", {"action": "home"})).status_code, 409)
+            self.config["control_backend"] = "adb"
+            self.assertEqual((await self.post("/device/command", {"action": "status"})).status_code, 409)
             self.config["control_backend"] = "app"
-            for action in ("screenshot", "location", "usage_stats", "suspend_app", "suspend_video_apps"):
+            for action in ("screenshot", "location", "usage_stats", "suspend_app", "suspend_video_apps", "home"):
                 self.assertEqual((await self.post("/device/command", {"action": action})).status_code, 403)
             execute.assert_not_called()
 
@@ -454,85 +452,6 @@ class AppApiTests(unittest.IsolatedAsyncioTestCase):
         response = await self.client.get("/astrbot_plugin_phone_agent/app/notifications")
         self.assertEqual(response.status_code, 403)
 
-    async def test_operit_retry_respects_mode_status_and_concurrency(self):
-        task = {"status": "failed", "task": "打开应用", "owner": "user"}
-        self.plugin._operit_tasks["original"] = task
-        response = await self.post("/operit_task_retry", {"task_id": "original"})
-        self.assertEqual(response.status_code, 409)
-        self.config["control_backend"] = "operit"
-        for status in ("queued", "running", "completed"):
-            task["status"] = status
-            response = await self.post("/operit_task_retry", {"task_id": "original"})
-            self.assertEqual(response.status_code, 409)
-        task["status"] = "failed"
-        self.config["max_background_tasks"] = 1
-        self.plugin._operit_tasks["busy"] = {"status": "running"}
-        response = await self.post("/operit_task_retry", {"task_id": "original"})
-        self.assertEqual(response.status_code, 409)
-        with patch.object(self.plugin, "_authorized", return_value=True), \
-                patch.object(self.plugin, "_event_owner", return_value="user"):
-            result = json.loads(await self.plugin.operit_task_retry(object(), task_id="original"))
-        self.assertFalse(result["success"])
-        self.assertEqual(result["error_code"], "retry_unavailable")
-        self.assertEqual(len(self.plugin._operit_tasks), 2)
-
-    async def test_operit_fallback_never_replays_uncertain_or_rejected_commands(self):
-        self.config.update({"operit_token": "test", "operit_base_url": "http://phone.example", "relay_base_url": "https://relay.example", "relay_token": "test"})
-        for direct in ({"success": False, "error": "timeout", "safe_to_retry": False},
-                       {"success": False, "error": "explicit rejection"},
-                       {"success": False, "error": "invalid response"}):
-            with patch.object(self.plugin, "_operit_task_direct", return_value=direct), \
-                    patch.object(self.plugin, "_relay_submit") as relay:
-                self.assertEqual(self.plugin._operit_task_sync("home", False, "WINDOW"), direct)
-                relay.assert_not_called()
-        with patch.object(self.plugin, "_operit_task_direct", return_value={"success": False, "safe_to_retry": True}), \
-                patch.object(self.plugin, "_relay_submit", return_value={"success": True}) as relay:
-            self.assertTrue(self.plugin._operit_task_sync("home", False, "WINDOW")["success"])
-            relay.assert_called_once()
-
-    async def test_operit_transport_distinguishes_refused_from_unknown_execution(self):
-        self.config.update({"operit_token": "test", "operit_base_url": "http://phone.example"})
-        for error, safe in ((ConnectionRefusedError("refused"), True), (TimeoutError("timeout"), False),
-                            (ConnectionResetError("reset"), False)):
-            with patch.object(module, "open_http", side_effect=module.urllib.error.URLError(error)):
-                result = self.plugin._operit_task_direct("home", False, "WINDOW")
-            self.assertEqual(result["safe_to_retry"], safe)
-
-    async def test_operit_redirect_does_not_replay_via_relay(self):
-        import threading
-        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-
-        requests = []
-
-        class Redirect(BaseHTTPRequestHandler):
-            def do_POST(self):
-                self.rfile.read(int(self.headers.get("Content-Length", "0")))
-                requests.append(self.path)
-                self.send_response(302)
-                self.send_header("Location", "http://redirect-target.invalid/after-execution")
-                self.send_header("Content-Length", "0")
-                self.end_headers()
-
-            def log_message(self, *args):
-                pass
-
-        server = ThreadingHTTPServer(("127.0.0.1", 0), Redirect)
-        worker = threading.Thread(target=lambda: server.serve_forever(poll_interval=0.01), daemon=True)
-        worker.start()
-        self.config.update({"operit_token": "test", "operit_base_url": f"http://127.0.0.1:{server.server_port}",
-                            "relay_base_url": "https://relay.example", "relay_token": "test"})
-        try:
-            with patch.object(self.plugin, "_relay_submit") as relay:
-                result = self.plugin._operit_task_sync("home", False, "WINDOW")
-            relay.assert_not_called()
-            self.assertFalse(result["success"])
-            self.assertEqual(result["error"], "Operit HTTP 302")
-            self.assertEqual(requests, ["/api/external-chat"])
-        finally:
-            server.shutdown()
-            server.server_close()
-            worker.join(timeout=1)
-
     async def test_phone_screenshot_decodes_image_and_survives_missing_delivery(self):
         import base64 as _b64
         self.config["enable_screenshot_tool"] = True
@@ -579,8 +498,7 @@ class AppApiTests(unittest.IsolatedAsyncioTestCase):
         response = await self.post("/config", {"control_backend": "phone_buddy", "app_direct_urls": "http://phone.example:8260"})
         self.assertEqual(response.status_code, 200)
         self.assertEqual(self.config["control_backend"], "app")
-        with patch.object(self.plugin.device_app, "health", return_value={"available": True}), \
-                patch.object(self.plugin, "_operit_health_sync", side_effect=AssertionError("wrong backend")):
+        with patch.object(self.plugin.device_app, "health", return_value={"available": True}):
             response = await self.post("/test_backend", {})
             self.assertTrue((await response.get_json())["success"])
 

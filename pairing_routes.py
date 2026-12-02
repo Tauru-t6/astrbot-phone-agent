@@ -128,10 +128,6 @@ class PairingMixin:
         device = principal["device_id"]
         row=self._devices.rows.get(device)
         if row and row["device_kind"]!=principal["device_kind"]:return "device_kind_mismatch"
-        if path == "/device/register":
-            # Credentials are not transferable across App roles.
-            row = self._devices.rows.get(device)
-            if row and row["device_kind"] != principal["device_kind"]: return "device_kind_mismatch"
         if path in {"/app/task/approve", "/app/task/reject"}:
             approval = self._task_runs.approval(str(payload.get("approval_id", "")))
             if not approval: return "not_found"
@@ -168,8 +164,15 @@ class PairingMixin:
         kind = payload.get("device_kind", "bot")
         if not isinstance(replace,str) or not isinstance(kind,str) or kind not in {"bot","personal"}:
             return jsonify({"success": False, "error_code": "invalid_pairing_scope"}), 400
-        if replace and (replace not in self._devices.rows or self._devices.rows[replace]["device_kind"] != kind):
-            return jsonify({"success": False, "error_code": "device_kind_mismatch"}), 409
+        if replace:
+            fleet_row = self._devices.rows.get(replace)
+            paired_row = self._pairing.devices.get(replace)
+            if fleet_row is None and paired_row is None:
+                return jsonify({"success": False, "error_code": "unknown_device"}), 404
+            if (fleet_row is not None and fleet_row["device_kind"] != kind) or (
+                paired_row is not None and paired_row["device_kind"] != kind
+            ):
+                return jsonify({"success": False, "error_code": "device_kind_mismatch"}), 409
         try:
             code = self._pairing.create(endpoint=str(self.config.get("pairing_public_url") or ""), device_kind=kind,
                 subject=subject, owner_token=token, replace_device_id=replace)
@@ -193,7 +196,10 @@ class PairingMixin:
         except ValueError:payload=None
         device = payload.get("device_id") if isinstance(payload, dict) else ""
         try: self._pairing.revoke(device)
-        except (TypeError, ValueError): return jsonify({"success": False, "error_code": "unknown_device"}), 404
+        except (TypeError, ValueError) as exc:
+            if str(exc) == "pairing_storage_invalid":
+                return jsonify({"success": False, "error_code": "storage_unavailable"}), 503
+            return jsonify({"success": False, "error_code": "unknown_device"}), 404
         except OSError: return jsonify({"success": False, "error_code": "storage_unavailable"}), 503
         for item in self._task_runs.runs(limit=50):
             run = self._task_runs.run(item["run_id"])

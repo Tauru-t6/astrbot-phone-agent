@@ -146,13 +146,15 @@ class _GuardFixture(unittest.IsolatedAsyncioTestCase):
                     "shizuku_ready": True,
                     "screen_interactive": True,
                 })
-        async def fake_observe():
+        async def fake_observe(*_args, **_kwargs):
             if not side_effects:
                 return {"fresh": False, "error": "no more observations"}
             if len(side_effects) == 1:
                 current = side_effects[0]
             else:
                 current = side_effects.pop(0)
+            if isinstance(current, dict) and current.get("fresh") and "reported_at" not in current:
+                return {**current, "reported_at": time.time()}
             return current
         return fake_observe
 

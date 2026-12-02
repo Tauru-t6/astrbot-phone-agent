@@ -53,6 +53,12 @@ class UiApiTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(response.status_code, 200, await response.get_data(as_text=True))
         return self.plugin._devices.backend(device_id)
 
+    async def register_bot(self, device_id="bot-1", version="0.4.0"):
+        """UI tasks execute on a Bot; the Personal phone is the requesting control plane."""
+        if self.plugin._devices.backend("personal-1") is None:
+            await self.register()
+        return await self.register(device_id, "bot", version)
+
     def snapshot(self):
         self.snapshot_counter += 1
         return {"schema_version": 1, "snapshot_id": "snapshot-" + str(self.snapshot_counter),
@@ -84,7 +90,7 @@ class UiApiTests(unittest.IsolatedAsyncioTestCase):
         return entered, release
 
     def scope(self, **updates):
-        return {"goal": "打开哔哩哔哩并显示合成验收结果", "package": PACKAGE, "device_id": "personal-1",
+        return {"goal": "打开哔哩哔哩并显示合成验收结果", "package": PACKAGE, "device_id": "bot-1",
                 "requester_device_id": "personal-1", "allowed_texts": [],
                 "success_texts": ["synthetic result"], "completion_mode": "visible_text", "max_steps": 5, **updates}
 
@@ -126,7 +132,7 @@ class UiApiTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_requester_sees_bot_task_but_unrelated_device_does_not(self):
         await self.register()
-        await self.register("bot-1", "bot")
+        await self.register_bot("bot-1")
         await self.register("other-1", "personal")
         proposal = await self.propose(device_id="bot-1")
         run_id = proposal["run"]["run_id"]
@@ -137,11 +143,11 @@ class UiApiTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(run_id in {row["run_id"] for row in state["task_approvals"]}, visible)
 
     async def test_proposal_discloses_complete_scope_and_executes_nothing(self):
-        backend = await self.register()
+        backend = await self.register_bot("bot-1")
         execute = self.simulate_phone(backend)
         proposal = await self.propose(allowed_texts=["synthetic query"])
         self.assertEqual(proposal["run"]["status"], "waiting_approval")
-        self.assertEqual(proposal["approval"]["scope"], {"device_id": "personal-1", "device_role": "personal",
+        self.assertEqual(proposal["approval"]["scope"], {"device_id": "bot-1", "device_role": "bot",
             "package": PACKAGE, "allowed_texts": ["synthetic query"], "success_texts": ["synthetic result"],
             "completion_mode": "visible_text", "max_steps": 5})
         self.assertEqual(proposal["approval"]["mode"], "ui")
@@ -151,7 +157,7 @@ class UiApiTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.plugin._task_runs.grants(), [])
 
     async def test_disabled_switches_block_proposals_without_model_or_device(self):
-        backend = await self.register()
+        backend = await self.register_bot("bot-1")
         execute = self.simulate_phone(backend)
         for key in ["enabled", "enable_ui_tasks", "enable_task_execute", "enable_observe_tool"]:
             with self.subTest(key=key):
@@ -164,14 +170,14 @@ class UiApiTests(unittest.IsolatedAsyncioTestCase):
         self.provider.text_chat.assert_not_awaited()
 
     async def test_old_app_unknown_device_and_unassigned_role_cannot_propose(self):
-        await self.register(version="0.3.28")
+        await self.register_bot("bot-1", version="0.3.28")
         response = await self.post("/app/ui-task/propose", self.scope())
         self.assertEqual((await response.get_json())["error_code"], "app_upgrade_required")
         response = await self.post("/app/ui-task/propose", self.scope(device_id="unknown"))
         self.assertEqual((await response.get_json())["error_code"], "unknown_device")
         await self.register("second-personal", "personal")
         response = await self.post("/app/ui-task/propose", self.scope(device_id="second-personal"))
-        self.assertEqual((await response.get_json())["error_code"], "device_role_required")
+        self.assertEqual((await response.get_json())["error_code"], "bot_device_required")
 
     async def test_malformed_scope_is_rejected_without_creating_any_run(self):
         await self.register()
@@ -187,7 +193,7 @@ class UiApiTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.plugin._task_runs.runs(), [])
 
     async def test_approval_returns_202_then_completes_only_after_fresh_evidence(self):
-        self.simulate_phone(await self.register())
+        self.simulate_phone(await self.register_bot("bot-1"))
         entered, release = self.block_model()
         proposal = await self.propose()
         response = await self.approve(proposal)
@@ -196,19 +202,19 @@ class UiApiTests(unittest.IsolatedAsyncioTestCase):
         await asyncio.wait_for(entered.wait(), 2)
         run = self.plugin._task_runs.run(proposal["run"]["run_id"])
         self.assertNotEqual(run.status, "done")
-        self.assertIn("personal-1", self.plugin._ui_busy_devices)
+        self.assertIn("bot-1", self.plugin._ui_busy_devices)
         release.set()
         run = await self.finished(proposal)
         self.assertEqual(run.status, "done", run.last_error)
         self.assertTrue(run.summary["completion_verified"])
         self.assertEqual([action for _, action, _ in self.calls], ["open_app", "ui_snapshot", "ui_snapshot"])
-        self.assertNotIn("personal-1", self.plugin._ui_busy_devices)
+        self.assertNotIn("bot-1", self.plugin._ui_busy_devices)
         self.assertNotIn("private screen marker", Path(self.config["task_runs_path"]).read_text(encoding="utf-8"))
         self.assertNotIn("private screen marker", Path(self.config["audit_log_path"]).read_text(encoding="utf-8"))
 
     async def test_approval_acts_only_on_selected_bot_and_cannot_be_replayed(self):
         personal_execute = self.simulate_phone(await self.register())
-        self.simulate_phone(await self.register("bot-1", "bot"))
+        self.simulate_phone(await self.register_bot("bot-1"))
         proposal = await self.propose(device_id="bot-1")
         self.assertEqual((await self.approve(proposal)).status_code, 202)
         run = await self.finished(proposal)
@@ -223,7 +229,7 @@ class UiApiTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(self.plugin._task_runs.grants()), 1)
 
     async def test_pending_ui_task_can_be_cancelled_after_global_feature_disable(self):
-        self.simulate_phone(await self.register())
+        self.simulate_phone(await self.register_bot("bot-1"))
         proposal = await self.propose()
         self.config.update(enabled=False, enable_ui_tasks=False, enable_task_execute=False)
         response = await self.post("/app/task/cancel", {"run_id": proposal["run"]["run_id"]})
@@ -233,7 +239,7 @@ class UiApiTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.plugin._task_runs.approval(proposal["approval"]["approval_id"]).pending())
 
     async def test_running_ui_task_can_be_cancelled_while_model_is_waiting(self):
-        self.simulate_phone(await self.register())
+        self.simulate_phone(await self.register_bot("bot-1"))
         entered, _ = self.block_model({"action": "tap", "node_id": "n1"})
         proposal = await self.propose()
         self.assertEqual((await self.approve(proposal)).status_code, 202)
@@ -247,7 +253,7 @@ class UiApiTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.plugin._ui_busy_devices)
 
     async def test_cancel_keeps_device_busy_until_inflight_worker_has_returned(self):
-        backend = await self.register()
+        backend = await self.register_bot("bot-1")
         loop = asyncio.get_running_loop()
         entered, returned = asyncio.Event(), asyncio.Event()
         release = threading.Event()
@@ -268,7 +274,7 @@ class UiApiTests(unittest.IsolatedAsyncioTestCase):
                 response = await asyncio.wait_for(self.post("/app/task/cancel", {"run_id": proposal["run"]["run_id"]}), 1)
                 self.assertEqual(response.status_code, 200)
                 await self.finished(proposal)
-                self.assertIn("personal-1", self.plugin._ui_busy_devices)
+                self.assertIn("bot-1", self.plugin._ui_busy_devices)
                 second = await self.propose()
                 response = await self.approve(second)
                 self.assertEqual(response.status_code, 409)
@@ -279,13 +285,13 @@ class UiApiTests(unittest.IsolatedAsyncioTestCase):
                 # The thread sets returned immediately before its task resolves;
                 # await one loop tick for the reservation's completion callback.
                 for _ in range(10):
-                    if "personal-1" not in self.plugin._ui_busy_devices:
+                    if "bot-1" not in self.plugin._ui_busy_devices:
                         break
                     await asyncio.sleep(0.01)
-            self.assertNotIn("personal-1", self.plugin._ui_busy_devices)
+            self.assertNotIn("bot-1", self.plugin._ui_busy_devices)
 
     async def test_grant_revoked_during_route_probe_prevents_command_dispatch(self):
-        backend = await self.register()
+        backend = await self.register_bot("bot-1")
         loop = asyncio.get_running_loop()
         entered = asyncio.Event()
         release = threading.Event()
@@ -314,7 +320,7 @@ class UiApiTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(any(method == "POST" for _, method in requests))
 
     async def test_plugin_termination_waits_for_inflight_transport(self):
-        backend = await self.register()
+        backend = await self.register_bot("bot-1")
         loop = asyncio.get_running_loop()
         entered = asyncio.Event()
         release = threading.Event()
@@ -330,7 +336,7 @@ class UiApiTests(unittest.IsolatedAsyncioTestCase):
             try:
                 await asyncio.sleep(0.03)
                 self.assertFalse(termination.done())
-                self.assertIn("personal-1", self.plugin._ui_busy_devices)
+                self.assertIn("bot-1", self.plugin._ui_busy_devices)
             finally:
                 release.set()
                 await asyncio.wait_for(termination, 2)
@@ -338,7 +344,7 @@ class UiApiTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.plugin._ui_busy_devices, set())
 
     async def test_policy_revoked_during_model_await_stops_next_write(self):
-        self.simulate_phone(await self.register())
+        self.simulate_phone(await self.register_bot("bot-1"))
         entered, release = self.block_model({"action": "tap", "node_id": "n1"})
         proposal = await self.propose()
         self.assertEqual((await self.approve(proposal)).status_code, 202)
@@ -351,7 +357,7 @@ class UiApiTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_role_revision_changed_while_model_waits_stops_next_write(self):
         await self.register()
-        self.simulate_phone(await self.register("bot-1", "bot"))
+        self.simulate_phone(await self.register_bot("bot-1"))
         entered, release = self.block_model({"action": "tap", "node_id": "n1"})
         proposal = await self.propose(device_id="bot-1")
         self.assertEqual((await self.approve(proposal)).status_code, 202)
@@ -364,16 +370,16 @@ class UiApiTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([a for _, a, _ in self.calls if a != "ui_snapshot"], ["open_app"])
 
     async def test_endpoint_or_app_version_change_invalidates_pending_approval(self):
-        backend = await self.register()
+        backend = await self.register_bot("bot-1")
         execute = self.simulate_phone(backend)
         proposal = await self.propose()
-        self.plugin._devices.register({"device_id": "personal-1", "device_kind": "personal",
+        self.plugin._devices.register({"device_id": "bot-1", "device_kind": "bot",
             "app_version": "0.4.0", "base_url": "http://replacement-endpoint:8260"})
         response = await self.approve(proposal)
         self.assertEqual(response.status_code, 409)
         self.assertEqual((await response.get_json())["error_code"], "device_changed")
         proposal = await self.propose()
-        self.plugin._devices.register({"device_id": "personal-1", "device_kind": "personal",
+        self.plugin._devices.register({"device_id": "bot-1", "device_kind": "bot",
             "app_version": "0.3.28", "base_url": "http://replacement-endpoint:8260"})
         response = await self.approve(proposal)
         self.assertEqual(response.status_code, 403)
@@ -381,27 +387,27 @@ class UiApiTests(unittest.IsolatedAsyncioTestCase):
         execute.assert_not_called()
 
     async def test_app_version_downgraded_during_model_await_stops_next_write(self):
-        self.simulate_phone(await self.register())
+        self.simulate_phone(await self.register_bot("bot-1"))
         entered, release = self.block_model({"action": "tap", "node_id": "n1"})
         proposal = await self.propose()
         self.assertEqual((await self.approve(proposal)).status_code, 202)
         await asyncio.wait_for(entered.wait(), 2)
-        await self.register(version="0.3.28")
+        await self.register_bot("bot-1", version="0.3.28")
         release.set()
         run = await self.finished(proposal)
         self.assertNotEqual(run.status, "done")
         self.assertEqual([a for _, a, _ in self.calls if a != "ui_snapshot"], ["open_app"])
 
     async def test_ui_approval_is_blocked_by_another_ui_or_planned_run_on_same_device(self):
-        backend = await self.register()
+        backend = await self.register_bot("bot-1")
         execute = self.simulate_phone(backend)
         proposal = await self.propose()
-        self.plugin._ui_busy_devices.add("personal-1")
+        self.plugin._ui_busy_devices.add("bot-1")
         response = await self.approve(proposal)
         self.assertEqual(response.status_code, 409)
         self.assertEqual((await response.get_json())["error_code"], "device_busy")
         self.plugin._ui_busy_devices.clear()
-        planned = module.PhoneTaskRun.new("synthetic planned task", subject="synthetic-owner", device_id="personal-1")
+        planned = module.PhoneTaskRun.new("synthetic planned task", subject="synthetic-owner", device_id="bot-1")
         self.plugin._task_runs.add_run(planned)
         self.plugin._task_executor._executing.add(planned.run_id)
         self.addCleanup(self.plugin._task_executor._executing.discard, planned.run_id)
@@ -412,7 +418,7 @@ class UiApiTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.plugin._task_runs.grants(), [])
 
     async def test_planned_approval_cannot_write_while_ui_owns_same_device(self):
-        backend = await self.register()
+        backend = await self.register_bot("bot-1")
         execute = self.simulate_phone(backend)
         planned = module.PhoneTaskRun.new("synthetic planned task", subject="synthetic-owner", device_id="personal-1")
         planned.add_step("open_app", {"package": PACKAGE})
@@ -429,10 +435,10 @@ class UiApiTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(any(call.args and call.args[0] == "open_app" for call in execute.call_args_list))
 
     async def test_direct_ui_commands_require_task_approval_even_if_feature_is_enabled(self):
-        execute = self.simulate_phone(await self.register())
+        execute = self.simulate_phone(await self.register_bot("bot-1"))
         for action in ["ui_snapshot", "ui_action"]:
             with self.subTest(action=action):
-                response = await self.post("/device/command", {"device_id": "personal-1", "action": action,
+                response = await self.post("/device/command", {"device_id": "bot-1", "action": action,
                     "args": {"expected_package": PACKAGE, "snapshot_id": "synthetic"}})
                 self.assertEqual(response.status_code, 403)
                 self.assertEqual((await response.get_json())["error_code"], "ui_task_approval_required")
@@ -440,6 +446,7 @@ class UiApiTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_cross_origin_proposal_and_cancel_are_rejected(self):
         await self.register()
+        await self.register_bot("bot-1")
         response = await self.post("/app/ui-task/propose", self.scope(), headers={"Origin": "https://untrusted.example"})
         self.assertEqual(response.status_code, 403)
         proposal = await self.propose()
@@ -454,16 +461,20 @@ class UiApiTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_chat_bot_selection_never_falls_back_to_personal_phone(self):
         execute = self.simulate_phone(await self.register())
-        result = json.loads(await self.plugin.phone_ui_task(self.event(), goal="synthetic search", package=PACKAGE,
-            device_role="bot", success_texts_json='["synthetic result"]'))
-        self.assertFalse(result["success"])
-        self.assertEqual(result["error_code"], "device_not_registered")
+        # No Bot is registered: a Bot request must not fall back to the Personal
+        # phone, and the Personal phone is never a UI task target.
+        for role, code in [("bot", "device_not_registered"), ("personal", "bot_device_required")]:
+            with self.subTest(role=role):
+                result = json.loads(await self.plugin.phone_ui_task(self.event(), goal="synthetic search", package=PACKAGE,
+                    device_role=role, success_texts_json='["synthetic result"]'))
+                self.assertFalse(result["success"])
+                self.assertEqual(result["error_code"], code)
         self.assertEqual(self.plugin._task_runs.runs(), [])
         execute.assert_not_called()
 
     async def test_chat_proposal_selects_bot_scope_and_status_reports_actual_completion(self):
-        self.simulate_phone(await self.register())
-        self.simulate_phone(await self.register("bot-1", "bot"))
+        self.simulate_phone(await self.register_bot("bot-1"))
+        self.simulate_phone(await self.register_bot("bot-1"))
         result = json.loads(await self.plugin.phone_ui_task(self.event(), goal="synthetic search", package=PACKAGE,
             device_role="bot", allowed_texts_json='[]', success_texts_json='["synthetic result"]'))
         self.assertTrue(result["success"], result)
@@ -484,6 +495,7 @@ class UiApiTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_chat_ui_scope_and_task_status_are_private_and_owner_bound(self):
         await self.register()
+        await self.register_bot("bot-1")
         proposal = await self.propose()
         self.config["allowed_user_ids"] = "synthetic-owner,another-owner"
         for event in [self.event(group=True), self.event("unknown-owner")]:
@@ -511,7 +523,7 @@ class UiApiTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_bot_cannot_upload_a_personal_health_snapshot(self):
         await self.register()
-        await self.register("bot-1", "bot")
+        await self.register_bot("bot-1")
         self.config["enable_health_tools"] = True
         response = await self.post("/app/health/snapshot", {"device_id": "bot-1", "schema_version": 1, "days": []})
         self.assertEqual(response.status_code, 409)
@@ -519,7 +531,7 @@ class UiApiTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_bot_notifications_do_not_read_or_write_personal_store(self):
         await self.register()
-        await self.register("bot-1", "bot")
+        await self.register_bot("bot-1")
         self.config["enable_notification_tool"] = True
         self.plugin._notifications = [{"key": "synthetic-personal", "title": "personal fixture"}]
         response = await self.client.get("/astrbot_plugin_phone_agent/app/notifications?device_id=bot-1")
@@ -532,7 +544,7 @@ class UiApiTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.plugin._notifications, [{"key": "synthetic-personal", "title": "personal fixture"}])
 
     async def test_failed_approval_persistence_does_not_start_phone_or_background_job(self):
-        execute = self.simulate_phone(await self.register())
+        execute = self.simulate_phone(await self.register_bot("bot-1"))
         proposal = await self.propose()
         with patch.object(self.plugin._task_runs, "save", return_value=False):
             response = await self.approve(proposal)

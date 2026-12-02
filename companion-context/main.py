@@ -1202,44 +1202,18 @@ class PhoneCompanionContext(Star):
                         pass
                 # Sample is stale or missing timestamp — discard cache.
                 self._screen_cache = None
-        # R06: prefer the App heartbeat cache when control_backend=app.
-        backend = getattr(phone, "_control_backend", lambda: "operit")()
+        backend = getattr(phone, "_control_backend", lambda: "app")()
         if callable(backend):
             backend = backend()
-        if backend == "app":
-            snapshot = self._screen_snapshot_from_app(phone)
-            if not self._screen_read_allowed(phone) or self._device_generation(phone) != generation:
-                self._screen_cache = None
-                return {}
-            if snapshot:
-                # Store the original reported_at so cache validity is
-                # checked against the phone's sampling time, not our cache time.
-                self._screen_cache = (generation, datetime.now(), snapshot)
-            return snapshot
-        # Operit fallback for legacy deployments.
-        try:
-            available = await asyncio.wait_for(
-                asyncio.to_thread(phone._operit_health_sync),
-                timeout=8,
-            )
-        except Exception:
+        if backend != "app":
             return {}
+        snapshot = self._screen_snapshot_from_app(phone)
         if not self._screen_read_allowed(phone) or self._device_generation(phone) != generation:
             self._screen_cache = None
             return {}
-        if not isinstance(available, dict) or not available.get("available"):
-            return {}
-        prompt = (
-            "只观察当前手机，只输出一行严格 JSON，不要 Markdown："
-            '{"foreground":"Android包名或空字符串","activity":"video|chat|work|reading|idle|unknown","battery":0}。'
-            "不要返回屏幕原文、联系人、账号或消息内容，不要点击、输入或修改任何内容。"
-        )
-        result = await asyncio.to_thread(phone._operit_task_sync, prompt, False, "WINDOW")
-        if not self._screen_read_allowed(phone) or self._device_generation(phone) != generation:
-            self._screen_cache = None
-            return {}
-        snapshot = self._strict_screen_signal(result)
         if snapshot:
+            # Store the original reported_at so cache validity is
+            # checked against the phone's sampling time, not our cache time.
             self._screen_cache = (generation, datetime.now(), snapshot)
         return snapshot
 

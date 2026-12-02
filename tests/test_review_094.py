@@ -37,20 +37,6 @@ class RuntimeReviewTests(unittest.IsolatedAsyncioTestCase):
         await self.plugin.terminate()
         self.temp.cleanup()
 
-    async def test_workflow_extras_remain_single_literal_device_shell_arguments(self):
-        self.plugin._run = AsyncMock(return_value=(0, "", ""))
-        values = {"message": "hello; echo SYNTHETIC", "quoted": "' $(synthetic) & | < > `test`"}
-        result = await self.plugin._execute("trigger_workflow", {
-            "workflow_action": "example.action", "extras_json": json.dumps(values),
-        })
-        self.assertTrue(result["success"])
-        args = self.plugin._run.await_args.args
-        device_command = " ".join(args[args.index("shell") + 1:])
-        words = shlex.split(device_command)
-        self.assertEqual(words, ["am", "broadcast", "-n",
-            "com.ai.assistance.operit/.integrations.tasker.WorkflowTaskerReceiver", "-a", "example.action",
-            "--es", "message", values["message"], "--es", "quoted", values["quoted"]])
-
     async def test_pending_write_is_not_sent_after_runtime_switch_or_scope_revocation(self):
         cases = [{"enabled": False}, {"enable_task_execute": False},
                  {"task_execute_allowed_actions": "open_app"}]
@@ -183,25 +169,3 @@ class RuntimeReviewTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(entry["error_type"], "RuntimeError")
         self.assertEqual(entry["reason"], "error")
         self.assertNotIn(private_error, json.dumps(self.audit_rows()))
-
-    async def test_false_or_malformed_confirmation_never_dispatches_operit_or_workflow(self):
-        self.config["control_backend"] = "operit"
-        event = types.SimpleNamespace(unified_msg_origin="test:FriendMessage:user", get_sender_id=lambda: "user")
-        for confirmation in ("false", "0", "no", "off", "invalid", [], {}, 1, False):
-            with self.subTest(confirmation=confirmation):
-                with patch.object(self.plugin, "_operit_health_sync") as health, patch.object(
-                        self.plugin, "_operit_action", new=AsyncMock()) as action:
-                    result = json.loads(await self.plugin.operit_task(event, task="点击合成按钮", confirmed=confirmation))
-                    self.assertTrue(result.get("needs_confirmation"))
-                    workflow = json.loads(await self.plugin.phone_action(event, action="trigger_workflow", confirmed=confirmation))
-                    self.assertTrue(workflow.get("needs_confirmation"))
-                health.assert_not_called()
-                action.assert_not_awaited()
-
-    async def test_explicit_true_confirmation_can_dispatch_the_expected_workflow(self):
-        self.config["control_backend"] = "operit"
-        event = types.SimpleNamespace(unified_msg_origin="test:FriendMessage:user", get_sender_id=lambda: "user")
-        with patch.object(self.plugin, "_operit_action", new=AsyncMock(return_value={"success": True})) as action:
-            result = json.loads(await self.plugin.phone_action(event, action="trigger_workflow", confirmed="true"))
-        self.assertTrue(result["success"])
-        action.assert_awaited_once()

@@ -162,10 +162,10 @@
 
     <section id="overview" class="view active" aria-label="手机概览">
       <div class="grid stats">
-        <article class="panel stat"><div class="stat-top"><span id="backendLabel">设备连接</span><span class="stat-icon"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="6" y="2" width="12" height="20" rx="3"/><path d="M10 5h4m-3 14h2"/></svg></span></div><strong id="operitState">--</strong><small id="operitVersion">等待读取设备状态</small></article>
+        <article class="panel stat"><div class="stat-top"><span id="backendLabel">设备连接</span><span class="stat-icon"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="6" y="2" width="12" height="20" rx="3"/><path d="M10 5h4m-3 14h2"/></svg></span></div><strong id="deviceState">--</strong><small id="deviceVersion">等待读取设备状态</small></article>
         <article class="panel stat"><div class="stat-top"><span>健康同步</span><span class="stat-icon"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M20.5 5.6c-2-2-5.1-1.8-7 .2L12 7.3l-1.5-1.5c-1.9-2-5-2.2-7-.2-2 2.1-2 5.4.2 7.6L12 21l8.3-7.8c2.2-2.2 2.2-5.5.2-7.6Z"/></svg></span></div><strong id="healthState">--</strong><small id="healthDate">等待读取健康摘要</small></article>
         <article class="panel stat"><div class="stat-top"><span>临时专注</span><span class="stat-icon warm"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M20.8 13.2A8.8 8.8 0 0 1 10.8 3.2a9 9 0 1 0 10 10Z"/></svg></span></div><strong id="sleepState">--</strong><small id="sleepUntil">等待读取限制状态</small></article>
-        <article class="panel stat"><div class="stat-top"><span>后台任务</span><span class="stat-icon"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="m12 3 9 5-9 5-9-5zM3 12l9 5 9-5M3 16l9 5 9-5"/></svg></span></div><strong id="taskCount">--</strong><small id="reminderCount">等待读取提醒</small></article>
+        <article class="panel stat"><div class="stat-top"><span>待办提醒</span><span class="stat-icon"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M18 8a6 6 0 0 0-12 0c0 7-3 9-3 9h18s-3-2-3-9M13.7 21a2 2 0 0 1-3.4 0"/></svg></span></div><strong id="reminderCount">--</strong><small>到期后同步至手机并通知</small></article>
       </div>
       <div class="grid overview-main">
         <article class="panel"><div class="panel-head"><div><div class="panel-heading"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M20.5 5.6c-2-2-5.1-1.8-7 .2L12 7.3l-1.5-1.5c-1.9-2-5-2.2-7-.2-2 2.1-2 5.4.2 7.6L12 21l8.3-7.8c2.2-2.2 2.2-5.5.2-7.6Z"/></svg><h2>健康摘要</h2></div><p id="healthCaption">最近一次可用记录，保留实际日期</p></div><button id="healthBtn" type="button">刷新健康</button></div><div id="healthRows" class="health-metrics"><div class="empty">正在读取健康摘要…</div></div><p class="health-footnote">缺失指标显示为空；同步时间不代表每项测量时间。</p><p id="healthNotice" class="notice"></p></article>
@@ -182,9 +182,7 @@
       <div class="settings-intro">选择手机使用的控制后端。已保存的凭据不会回显，Token 留空即可保持原值。</div>
       <article class="panel"><form id="settingsForm">
         <div class="form-section"><h3>设备连接</h3><div class="form-grid">
-          <label>控制后端<select id="control_backend"><option value="app">Phone Control App</option><option value="operit">OperitAI</option><option value="adb" hidden>ADB（旧版诊断）</option></select></label>
-          <label data-backend="operit">Operit 地址<input id="operit_base_url" placeholder="http://PHONE_TAILSCALE_IP:8094" autocapitalize="none" spellcheck="false"></label>
-          <label data-backend="operit">Operit Token<input id="operit_token" type="password" autocomplete="new-password" placeholder="留空保持已配置 Token"></label>
+          <label>控制后端<select id="control_backend"><option value="app">Phone Control App</option><option value="adb" hidden>ADB（旧版诊断）</option></select></label>
           <label data-backend="app">App 共享命令 Token<input id="app_shared_token" type="password" autocomplete="new-password" placeholder="留空保持已配置 Token"></label>
           <label data-backend="app" class="full">App 直连地址<input id="app_direct_urls" placeholder="http://phone-lan.example:8260,http://phone-tailnet.example:8260" autocapitalize="none" spellcheck="false"><small>多个地址用逗号分隔，按填写顺序尝试，建议内网地址在前。</small></label>
         </div></div>
@@ -210,7 +208,6 @@
     </div></section>
 
     <section id="logs" class="view" aria-label="任务与记录"><div class="grid two">
-      <article class="panel"><div class="panel-head"><div><h2>Operit 任务</h2><p>查看当前运行实例中的后台任务</p></div><button id="tasksBtn" type="button">刷新</button></div><p id="tasksNotice" class="notice"></p><div id="taskList" class="task-list"><div class="empty">暂无任务</div></div></article>
       <article class="panel"><div class="panel-head"><div><h2>操作记录</h2><p>最近 50 条审计，不包含密钥和消息正文</p></div><button id="auditBtn" type="button">刷新</button></div><div class="table-wrap"><table><thead><tr><th>时间</th><th>操作</th><th>详情</th></tr></thead><tbody id="auditBody"></tbody></table></div><p id="auditNotice" class="notice"></p></article>
     </div><article class="panel section-gap"><div class="panel-head"><div><h2>手机提醒</h2><p>把稍后要做的事，交给一个提醒。</p></div><button id="remindersBtn" type="button">刷新列表</button></div><form id="reminderForm"><div class="form-grid"><label>提醒内容<input id="reminder_text" maxlength="500" placeholder="例如：喝水，休息一下" required></label><label>多少分钟后<input id="reminder_minutes" type="number" min="1" max="10080" step="1" value="15" required></label></div><div class="actions"><button id="reminderCreateBtn" class="primary" type="button">创建手机提醒</button></div><p class="muted" style="font-size:12px">到期后同步至手机动态与本地通知。手机需保持连接，并允许发送通知。</p></form><p id="reminderNotice" class="notice"></p><div id="reminderList" class="task-list section-gap"><div class="empty">暂无提醒</div></div><p id="reminderListNotice" class="notice"></p></article></section>
     <footer class="page-footnote"><span>Phone Control · 你的设备工作空间</span><span id="lastRefresh">等待首次刷新</span></footer>
@@ -224,8 +221,8 @@ const text = value => value === null || value === undefined || value === '' ? '-
 const pending = new Map();
 const dirtyFields = new Set();
 const savedValues = new Map();
-const configFields = ['control_backend','operit_base_url','app_direct_urls','allowed_user_ids','app_aliases_json','sleep_guard_packages','sleep_guard_exempt_apps'];
-const secretFields = ['operit_token','app_shared_token'];
+const configFields = ['control_backend','app_direct_urls','allowed_user_ids','app_aliases_json','sleep_guard_packages','sleep_guard_exempt_apps'];
+const secretFields = ['app_shared_token'];
 let configRevision = 0;
 let hasStatusSnapshot = false;
 function setNotice(id, message, good=false) {
@@ -236,7 +233,7 @@ function setNotice(id, message, good=false) {
 async function request(method, name, data) {
   const result = await bridge[method](name, data);
   if (!result || typeof result !== 'object' || Array.isArray(result)) throw Error('服务器返回了无效数据');
-  if (result.success === false) throw Error(result.error || result.connection?.error || result.operit?.error || '操作失败，请重试');
+  if (result.success === false) throw Error(result.error || result.connection?.error || '操作失败，请重试');
   return result;
 }
 const get = (name, params) => request('apiGet', name, params);
@@ -324,28 +321,27 @@ function renderHealth(health) {
     : '<div class="empty"><strong>还没有可用的健康摘要</strong>在手机授权并开启健康同步，或检查服务器的健康来源配置。</div>';
 }
 function renderStatus(data, updateConfig = true) {
-  const isApp = data.control_backend === 'app';
-  const label = isApp ? 'Phone Control App' : data.control_backend === 'adb' ? 'ADB（旧版诊断）' : 'OperitAI';
-  const device = (isApp ? data.device_app : data.operit) || {};
+  const isApp = data.control_backend !== 'adb';
+  const label = isApp ? 'Phone Control App' : 'ADB（旧版诊断）';
+  const device = data.device_app || {};
   const health = data.health || {};
   const sleep = data.sleep_mode || {};
   const connected = device.available === true;
   $('backendLabel').textContent = '设备连接';
-  $('operitState').textContent = connected ? '已连接' : '未连接';
-  $('operitState').className = connected ? 'good-text' : 'bad-text';
-  $('operitVersion').textContent = label + (device.app_version || device.version ? ' · ' + (device.app_version || device.version) : '');
+  $('deviceState').textContent = connected ? '已连接' : '未连接';
+  $('deviceState').className = connected ? 'good-text' : 'bad-text';
+  $('deviceVersion').textContent = label + (device.app_version || device.version ? ' · ' + (device.app_version || device.version) : '');
   $('headerStatus').textContent = connected ? '设备在线' : '设备尚未连接';
   $('headerDot').className = 'dot ' + (connected ? 'good' : 'bad');
   $('connectionBadge').textContent = connected ? '在线' : '离线';
   $('connectionBadge').className = 'pill ' + (connected ? 'ok' : 'bad');
   $('sleepState').textContent = sleep.manual_active ? '进行中' : '未开启';
   $('sleepUntil').textContent = sleep.manual_active && sleep.until ? `结束于 ${healthSyncTime(sleep.until)}` : '需要时开启，到期恢复';
-  $('taskCount').textContent = data.tasks === undefined ? '--' : text(data.tasks);
-  $('reminderCount').textContent = data.reminders === undefined ? '暂无提醒状态' : `${data.reminders} 个待办提醒`;
+  $('reminderCount').textContent = data.reminders === undefined ? '--' : text(data.reminders);
   $('statusRows').innerHTML = renderRows([
     ['控制后端',label],
-    ['直连地址',isApp ? (device.base_url || data.config?.app_direct_urls) : data.config?.operit_base_url],
-    ['连接凭据',(isApp ? data.config?.app_shared_token_configured : data.config?.operit_token_configured) ? '已配置' : '未配置'],
+    ['直连地址',device.base_url || data.config?.app_direct_urls],
+    ['连接凭据',data.config?.app_shared_token_configured ? '已配置' : '未配置'],
     ['健康来源',healthSourceLabel(health.source)],
     ['最近健康同步',healthSyncTime(health.sync?.finished_at)],
     ['陪伴授权',data.config?.use_private_companion_auth ? '已开启' : '未开启'],
@@ -407,14 +403,13 @@ function refresh() {
       $('headerStatus').textContent = '状态读取失败';
       $('headerDot').className = 'dot bad';
       if (!hasStatusSnapshot) {
-        $('operitState').textContent = '待连接';
+        $('deviceState').textContent = '待连接';
         $('healthState').textContent = '待确认';
         $('sleepState').textContent = '--';
-        $('taskCount').textContent = '--';
-        $('operitVersion').textContent = '尚未读取设备状态';
+        $('deviceVersion').textContent = '尚未读取设备状态';
         $('healthDate').textContent = '尚未读取健康摘要';
         $('sleepUntil').textContent = '尚未读取限制状态';
-        $('reminderCount').textContent = '尚未读取提醒';
+        $('reminderCount').textContent = '--';
         for (const id of ['healthRows','statusRows','guardRows','careRows','taskRunRows']) {
           $(id).innerHTML = '<div class="empty">暂时无法读取，请检查连接后刷新。</div>';
         }
@@ -548,29 +543,6 @@ function sleepMode(mode) {
   });
 }
 function escapeHtml(value) { return String(value ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
-function taskBadge(status) {
-  const good = ['completed','done'].includes(status), bad = ['failed','cancelled','interrupted'].includes(status);
-  return `<span class="badge ${good ? 'good' : bad ? 'bad' : ''}">${escapeHtml(status || 'unknown')}</span>`;
-}
-function taskAction(id, action, button) {
-  return runAction('task:'+id,'tasksNotice',[button],async () => {
-    await post(action,{task_id:id});
-    setNotice('tasksNotice','操作已提交',true);
-    await loadTasks();
-  });
-}
-function loadTasks() {
-  return runAction('tasks','tasksNotice',['tasksBtn'],async () => {
-    const result = await get('tasks');
-    const entries = Object.entries(result.tasks || {}).reverse();
-    $('taskList').innerHTML = entries.length ? entries.map(([id,task]) => `<div class="task"><div class="task-head"><strong>${escapeHtml(id)}</strong>${taskBadge(task.status)}</div><div class="muted">${escapeHtml(task.task || '')} · ${escapeHtml(task.created_at || '')}</div><div class="actions" style="margin-top:8px">${['queued','running'].includes(task.status) ? `<button type="button" data-task-action="operit_task_cancel" data-task-id="${escapeHtml(id)}">取消等待</button>` : ''}${['failed','cancelled','interrupted'].includes(task.status) ? `<button type="button" data-task-action="operit_task_retry" data-task-id="${escapeHtml(id)}">重试</button>` : ''}</div></div>`).join('') : '<div class="empty">暂无任务</div>';
-    document.querySelectorAll('[data-task-action]').forEach(button => {
-      button.disabled = pending.has('task:'+button.dataset.taskId);
-      button.onclick = () => taskAction(button.dataset.taskId,button.dataset.taskAction,button);
-    });
-    setNotice('tasksNotice','');
-  });
-}
 function loadAudit() {
   return runAction('audit','auditNotice',['auditBtn'],async () => {
     const result = await get('audit',{limit:'50'});
@@ -701,7 +673,6 @@ $('policyRestoreBtn').onclick = () => applyPolicy('enable');
 $('policyConfigSaveBtn').onclick = savePolicyDefaults;
 $('sleepStartBtn').onclick = () => sleepMode('start');
 $('sleepStopBtn').onclick = () => sleepMode('stop');
-$('tasksBtn').onclick = loadTasks;
 $('auditBtn').onclick = loadAudit;
 $('remindersBtn').onclick = loadReminders;
 $('reminderCreateBtn').onclick = createReminder;
@@ -714,14 +685,14 @@ function scheduleRefresh() {
   if (document.hidden || !$('autoRefresh').checked) return;
   refreshTimer = setTimeout(async () => {
     refreshTimer = null;
-    if (!document.hidden && $('autoRefresh').checked) await Promise.all([refresh(),loadTasks(),loadReminders()]);
+    if (!document.hidden && $('autoRefresh').checked) await Promise.all([refresh(),loadReminders()]);
     scheduleRefresh();
   },15000);
 }
 $('autoRefresh').onchange = scheduleRefresh;
 document.addEventListener('visibilitychange',scheduleRefresh);
 scheduleRefresh();
-Promise.all([refresh(),loadTasks(),loadAudit(),loadReminders()]);
+Promise.all([refresh(),loadAudit(),loadReminders()]);
 </script>
 </body>
 </html>
