@@ -1230,7 +1230,7 @@ class PhoneCompanionContext(Star):
         return 0
 
     def _screen_snapshot_from_app(self, phone: Any) -> dict[str, Any]:
-        """Read foreground state from the App heartbeat cache, not Operit.
+        """Read foreground state from the App heartbeat cache.
 
         R06/R04-v3: validates reported_at freshness before using the sample.
         A stale or missing reported_at means the observation is unreliable —
@@ -1304,8 +1304,8 @@ class PhoneCompanionContext(Star):
             if self._feature_enabled("include_health", True):
                 tasks.append(asyncio.ensure_future(self._health_snapshot(phone)))
                 kinds.append("health")
-            # Screen observation is an explicit opt-in because it calls Operit
-            # during proactive message generation and can wake the phone agent.
+            # Screen observation is an explicit opt-in because it probes the
+            # phone during proactive message generation and can wake it.
             if self._feature_enabled("include_screen", False):
                 tasks.append(asyncio.ensure_future(self._screen_snapshot(phone)))
                 kinds.append("screen")

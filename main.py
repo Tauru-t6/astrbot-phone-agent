@@ -398,7 +398,7 @@ class PhoneAgentPlugin(RoutinesMixin, PairingMixin, CareSchedulerMixin, Star):
             return value.strip().lower() not in {"0", "false", "off", "no", "disabled"}
         return bool(value)
 
-    # Feature flags: core Operit phone control is always on; the rest is
+    # Feature flags: core phone control is always on; the rest is
     # opt-in per deployment so a fresh install only exposes what it uses.
     def _feature(self, key: str) -> bool:
         return self._bool_config("enable_" + key, False)
@@ -1043,6 +1043,32 @@ class PhoneAgentPlugin(RoutinesMixin, PairingMixin, CareSchedulerMixin, Star):
                     or scope.get("notify") or scope.get("entry_point", "app_home") != "app_home")
         return not extended or tuple(map(int, backend.registration()["app_version"].split("."))) >= (0, 5, 0)
 
+    def _bot_backend(self):
+        """The paired Bot phone's backend, or None. Bot-role devices only."""
+        for device_id, row in self._devices.rows.items():
+            if row["role"] == "bot":
+                return self._devices.backend(device_id)
+        return None
+
+    def _legacy_task_blocked(self, run) -> str:
+        """Why a fixed-step (non-UI) run may not start, or "" when it may.
+
+        R03: these runs only ever drive the Personal phone, whose role is to
+        sense, remind and suspend/restore. A run whose steps need anything else
+        is refused here, at approval time, even if a proposal survived from an
+        older version. The stored role revision is compared as well, so a role
+        change after the proposal invalidates the old consent.
+        """
+        device_id = run.device_id or ""
+        if device_id and self._devices.role(device_id) != "personal":
+            return "personal_device_required"
+        revision = run.summary.get("device_role_revision")
+        if isinstance(revision, int) and self._devices.revision(device_id) != revision:
+            return "device_changed"
+        blocked = next((step.action for step in run.steps
+                        if step.action in WRITE_ACTIONS and step.action not in PERSONAL_ALLOWED_ACTIONS), "")
+        return "personal_action_not_allowed" if blocked else ""
+
     def _device_task_busy(self, device_id):
         return (device_id in self._ui_busy_devices or any(
             run.device_id == device_id for key in self._task_executor._executing
@@ -1351,7 +1377,11 @@ class PhoneAgentPlugin(RoutinesMixin, PairingMixin, CareSchedulerMixin, Star):
         return {"success": True, "status": "running", "run": run.to_dict(), "approval": self._approval_public(approval.to_dict())}, 202
 
     async def _send_proactive_message(self, session: str, text: str, timeout: float = 30.0) -> tuple[bool, str]:
-        """Send one proactive chat message and treat host False/timeout/exception as failure."""
+        """Send one proactive chat message; only an explicit host receipt counts.
+
+        False, None, a timeout and an exception are all failures: the guard must
+        never advance state on a message the host did not confirm.
+        """
         try:
             outcome = await asyncio.wait_for(
                 self.context.send_message(session, MessageChain().message(text)),
@@ -1365,6 +1395,10 @@ class PhoneAgentPlugin(RoutinesMixin, PairingMixin, CareSchedulerMixin, Star):
             return False, _text(exc, 200) or type(exc).__name__
         if outcome is False:
             return False, "host_rejected_delivery"
+        if outcome is None:
+            # No receipt from the host: the platform may have sent it, but the
+            # guard must not start a grace deadline on an unconfirmed warning.
+            return False, "delivery_unconfirmed"
         return True, ""
 
     async def _notify_ui_result(self, run):
@@ -1519,6 +1553,7 @@ class PhoneAgentPlugin(RoutinesMixin, PairingMixin, CareSchedulerMixin, Star):
             run.transition("running")
             run.summary["planning"] = {"source": "llm", "steps": len(result.steps)}
             run.summary["device_generation"] = binding[1]
+            run.summary["device_role_revision"] = self._devices.revision(device_id)
             self._task_runs.add_run(run)
             return run
 
@@ -1617,6 +1652,16 @@ class PhoneAgentPlugin(RoutinesMixin, PairingMixin, CareSchedulerMixin, Star):
             run.device_id = current_device
             approval.device_id = current_device
             run.summary["device_generation"] = self.device_app.binding()[1]
+        blocked = self._legacy_task_blocked(run)
+        if blocked:
+            approval.decide(False, reason=blocked)
+            run.transition(RUN_CANCELLED, error=blocked)
+            self._task_runs.save()
+            self._audit("task_rejected", run_id=run.run_id, approval_id=approval.approval_id, reason=blocked)
+            return jsonify({"success": False, "error_code": blocked,
+                            "error": "this proposal is no longer allowed on the Personal phone; "
+                                     "use a UI task on the Bot phone instead",
+                            "approval": approval.to_dict()}), 409
         approval.decide(True, reason="approved")
         grant = ScopedGrant.issue(
             subject=approval.subject, device_id=approval.device_id,
@@ -2144,6 +2189,25 @@ class PhoneAgentPlugin(RoutinesMixin, PairingMixin, CareSchedulerMixin, Star):
             state["session"] = session
         return state
 
+    @staticmethod
+    def _device_reported_at(sample: Any) -> float | None:
+        """The phone's own sampling time, or None when it cannot be trusted.
+
+        R01: a missing, non-finite or far-future stamp is never replaced by the
+        server's receive time. A stamp far in the past is returned as-is so the
+        caller's freshness window can reject it with the right reason.
+        """
+        if not isinstance(sample, dict):
+            return None
+        value = sample.get("reported_at")
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            return None
+        if not math.isfinite(value) or value <= 0:
+            return None
+        if value - time.time() > 300:
+            return None
+        return float(value)
+
     async def _night_guard_observe(
         self,
         *,
@@ -2154,17 +2218,16 @@ class PhoneAgentPlugin(RoutinesMixin, PairingMixin, CareSchedulerMixin, Star):
         status = self.device_app.last_status()
         max_age = self._night_guard_int("night_guard_status_max_age_seconds", 90, 30, 600)
         if not force_probe and isinstance(status, dict):
-            reported_at = status.get("reported_at")
-            # B04: reported_at is None when the phone clock was skewed or the
-            # field was missing. That sample is NOT fresh — do not fall back
-            # to received_at for freshness decisions.
+            reported_at = self._device_reported_at(status)
+            # B04/R01: reported_at is None when the phone clock was skewed or the
+            # field was missing. That sample is NOT fresh — do not fall back to
+            # received_at for freshness decisions.
             if reported_at is not None:
                 try:
-                    reported_ts = float(reported_at)
-                    age = time.time() - reported_ts
+                    age = time.time() - reported_at
                     fresh = math.isfinite(age) and 0 <= age <= max_age
                     if fresh and min_reported_at is not None:
-                        fresh = reported_ts > float(min_reported_at)
+                        fresh = reported_at > float(min_reported_at)
                 except (TypeError, ValueError):
                     fresh = False
             else:
@@ -2187,19 +2250,23 @@ class PhoneAgentPlugin(RoutinesMixin, PairingMixin, CareSchedulerMixin, Star):
             )
         except asyncio.TimeoutError:
             return {"fresh": False, "error": "phone status probe timed out"}
-        if not result.get("success"):
-            return {"fresh": False, "error": _text(result.get("error"), 200)}
+        except Exception:
+            return {"fresh": False, "error": "phone status probe failed"}
+        if not isinstance(result, dict) or result.get("success") is not True:
+            return {"fresh": False, "error": _text(result.get("error") if isinstance(result, dict) else "", 200) or "phone status probe failed"}
         output = result.get("output")
         if not isinstance(output, dict):
             return {"fresh": False, "error": "phone returned no status payload"}
-        probe_reported_at = output.get("reported_at")
+        # R01: only the phone's own sampling time proves this is a new sample.
+        # An older App without reported_at therefore never yields a suspension.
+        probe_reported_at = self._device_reported_at(output)
+        self.device_app.record_device_status({**output, "device_id": self.device_app.binding()[0]})
         if probe_reported_at is None:
-            probe_reported_at = time.time()
-        self.device_app.record_device_status(output.get("device") or output)
+            return {"fresh": False, "error": "phone status sample has no trustworthy timestamp", "reported_at": None}
         return {
             "fresh": True,
             "foreground_package": _text(output.get("foreground_package"), 160),
-            "shizuku_ready": bool(output.get("shizuku_ready")),
+            "shizuku_ready": output.get("shizuku_ready") is True,
             "screen_interactive": output.get("screen_interactive"),
             "reported_at": probe_reported_at,
         }
@@ -2790,7 +2857,7 @@ class PhoneAgentPlugin(RoutinesMixin, PairingMixin, CareSchedulerMixin, Star):
 
     def _task_allowed_actions(self) -> set[str]:
         raw_value = self.config.get("task_execute_allowed_actions")
-        raw = "open_app,home,back" if raw_value is None else _text(raw_value, 240)
+        raw = "suspend_app,unsuspend_app" if raw_value is None else _text(raw_value, 240)
         # An explicit empty string is a deliberate "disable every action", not
         # an invitation to fall back to the default allow-list.
         return {item.strip() for item in re.split(r"[,\s]+", raw) if item.strip()}
@@ -2807,15 +2874,32 @@ class PhoneAgentPlugin(RoutinesMixin, PairingMixin, CareSchedulerMixin, Star):
         binding = (device_id, generation) if device_id is not None and generation is not None else self.device_app.binding()
         if self.device_app.binding() != binding:
             return {"success": False, "error_code": "device_changed", "error": "device binding changed"}
+        # R03: this executor is bound to the Personal phone (checked above), so
+        # the role check is a fixed allow-list. Personal only accepts sensing
+        # and suspend/restore; control actions need a UI task on the Bot phone.
+        if action not in PERSONAL_ALLOWED_ACTIONS:
+            return {"success": False, "error_code": "personal_action_not_allowed",
+                    "error": "this action only runs on a Bot phone through a UI task"}
         # Approval is not a permanent copy of the server's runtime policy.
         # Check immediately before each write, including after an awaited step.
         # Only the executor's bound rollback may restore an app after opt-out.
         restore_only = (recovery and action == "unsuspend_app" and device_id is not None
                         and generation is not None and CURRENT_TASK_BINDING.get() == binding)
+        # R03: an approved suspend/restore is a policy decision the user made
+        # per request, like a night-guard suspension, not a planned multi-step
+        # task. It therefore does not depend on the multi-step task switch; the
+        # executor has already checked this step against its approved grant
+        # (action, package, device, budget) before calling here.
+        approved_policy = (action in {"suspend_app", "unsuspend_app"} and device_id is not None
+                           and CURRENT_TASK_BINDING.get() == binding)
+        # The plugin switch and the action allow-list always apply; only the
+        # multi-step task switch is waived for an approved policy step.
         if not restore_only:
             if binding[0] in self._ui_busy_devices:
                 return {"success": False, "error_code": "device_busy", "error": "a UI task is using this device"}
-            if not self._enabled() or not self._feature("task_execute"):
+            if not self._enabled():
+                return {"success": False, "error_code": "disabled", "error": "phone agent disabled"}
+            if not approved_policy and not self._feature("task_execute"):
                 return {"success": False, "error_code": "disabled", "error": "task execution was disabled"}
             if action not in self._task_allowed_actions():
                 return {"success": False, "error_code": "action_not_enabled", "error": "task action is no longer enabled"}
@@ -3536,8 +3620,8 @@ class PhoneAgentPlugin(RoutinesMixin, PairingMixin, CareSchedulerMixin, Star):
 
     # ==================== Relay fallback (no VPN) ====================
     # When Tailscale is down the phone cannot be reached directly. The relay
-    # queue on the public server lets the phone's Operit workflow pick tasks
-    # up on its own schedule (deploy/relay/relay_server.py).
+    # queue on the public server lets the phone App pick commands up on its
+    # own schedule (deploy/relay/relay_server.py).
 
     def _relay_url(self) -> str:
         return _text(self.config.get("relay_base_url"), 500).rstrip("/")
@@ -3658,7 +3742,7 @@ class PhoneAgentPlugin(RoutinesMixin, PairingMixin, CareSchedulerMixin, Star):
     @_tolerate_nested_args
     @_feature_gate("phone_usage")
     async def phone_usage(self, event: AstrMessageEvent, days: int = 1, **_kwargs: Any) -> str:
-        """Read Android app usage time through Operit without changing the phone.
+        """Read Android app usage time from the Personal phone without changing it.
 
         Args:
             days(number): How many recent days of app usage to read, from 1 to 30. Defaults to 1.
@@ -3689,12 +3773,12 @@ class PhoneAgentPlugin(RoutinesMixin, PairingMixin, CareSchedulerMixin, Star):
         result_fields_json: str = "[]", result_count: int = 3, allow_vision: bool = False,
         remember_recipe: bool = False, notify: bool = False, entry_point: str = "app_home", **_kwargs: Any,
     ) -> str:
-        """Propose a human-approved UI task in one phone app: search, browse, change a non-sensitive setting, or draft text. Uses fresh screen nodes after each action. Choose bot only when the user means the dedicated Bot phone; personal means the user's phone. No execution before approval. Payment, login, permission changes, deletion and sending/publishing require manual handoff. Never invent input text or claim completion from this proposal; query phone_task_status afterwards. For simple open/home/suspend use phone_task_propose.
+        """Propose a human-approved UI task in one app on the dedicated Bot phone: search, browse, change a non-sensitive setting, or draft text. Uses fresh screen nodes after each action. UI tasks run only on the Bot phone; the user's Personal phone never executes them. No execution before approval. Payment, login, permission changes, deletion and sending/publishing require manual handoff. Never invent input text or claim completion from this proposal; query phone_task_status afterwards. To suspend or restore one app on the Personal phone use phone_app_policy.
 
         Args:
             goal(string): The user's requested task, without broadening its scope.
             package(string): One Android app package or configured alias, e.g. tv.danmaku.bili.
-            device_role(string): personal or bot. Defaults to personal, never silently falls back between devices.
+            device_role(string): Must be bot (the default). personal is not accepted: UI tasks never run on the Personal phone.
             device_id(string): Optional exact registered target ID instead of role selection.
             allowed_texts_json(string): JSON array of exact user-approved text literals the task may type, e.g. ["哆啦A梦"]. Empty for no typing.
             success_texts_json(string): JSON array of visible result texts required for completion. Must contain at least one; edit-box text alone never counts.
@@ -3793,7 +3877,7 @@ class PhoneAgentPlugin(RoutinesMixin, PairingMixin, CareSchedulerMixin, Star):
     @filter.llm_tool(name="phone_task_propose")
     @_tolerate_nested_args
     async def phone_task_propose(self, event: AstrMessageEvent, goal: str = "", **_kwargs: Any) -> str:
-        """Plan a bounded, ordered multi-step phone task and let the user approve the complete plan on the phone. If the planner asks for clarification, ask the user instead of guessing or claiming success. Use this when the user asks you to do something on their phone (go home, open or suspend an app). Never claim it is done: it only takes effect after the user approves on the device.
+        """Plan a bounded multi-step task on the user's Personal phone and let the user approve it. The Personal phone only performs app suspend/restore through this tool; opening apps, going home, tapping and typing run on the Bot phone through phone_ui_task. For a single app suspension or restore, prefer phone_app_policy. If the planner asks for clarification, ask the user instead of guessing or claiming success. Never claim it is done: it only takes effect after the user approves on the device or in chat.
 
         Args:
             goal(string): What the user wants done on the phone, worded close to their own request, e.g. "回到桌面" or "把抖音暂停".
@@ -4017,7 +4101,7 @@ class PhoneAgentPlugin(RoutinesMixin, PairingMixin, CareSchedulerMixin, Star):
         confirmed: bool = False,
         **_kwargs: Any,
     ) -> str:
-        """Read the phone's location on demand through the configured App or Operit.
+        """Read the Personal phone's location on demand through the phone App.
 
         Call this only when the user explicitly asks for their location or the
         current task needs it. It never runs in the background and does not
@@ -4080,8 +4164,13 @@ class PhoneAgentPlugin(RoutinesMixin, PairingMixin, CareSchedulerMixin, Star):
         # The phone may be offline right now; the proposal is still useful and
         # the device is resolved again when the user approves it.
         device_id = _text(registration.get("device_id"), 64)
-        subject = next(iter(sorted(self._allowed_users())), "")
+        subject = self._event_user_id(event) if event is not None else ""
+        subject = subject or next(iter(sorted(self._allowed_users())), "")
         packages = [args["package"]] if args.get("package") else []
+        protected = [name for name in packages if self._protected_policy_error(name)]
+        if protected:
+            return {"success": False, "error_code": "protected_package",
+                    "error": self._protected_policy_error(protected[0])}
         # One request must not leave two pending approvals behind when the model
         # calls the tool twice: reuse the fresh identical one.
         existing = self._task_runs.pending_for(subject)
@@ -4092,6 +4181,7 @@ class PhoneAgentPlugin(RoutinesMixin, PairingMixin, CareSchedulerMixin, Star):
         run = PhoneTaskRun.new(goal, subject=subject, device_id=device_id)
         run.add_step("observe", {})
         run.add_step(action, dict(args))
+        run.summary["device_role_revision"] = self._devices.revision(device_id)
         ttl = self._task_float("task_approval_ttl_seconds", 180.0, 30.0, 300.0)
         approval = ApprovalRequest.create(
             run_id=run.run_id, subject=subject, device_id=device_id,
@@ -4108,6 +4198,11 @@ class PhoneAgentPlugin(RoutinesMixin, PairingMixin, CareSchedulerMixin, Star):
         else:
             payload["message"] = f"已在手机上发起待批准任务：{goal}。" + payload["message"]
         return payload
+
+    def _propose_policy_suspension(self, action: str, package: str, event: Any) -> dict[str, Any]:
+        """Create an approvable suspension; the phone is touched only after approval."""
+        package = self._resolve_package(package)
+        return self._propose_explicit_task(f"暂停 {package}", action, {"package": package}, event=event)
 
     def _approval_payload(self, approval: ApprovalRequest) -> dict[str, Any]:
         """The tool-facing view of a pending approval (new or reused)."""
@@ -4160,12 +4255,12 @@ class PhoneAgentPlugin(RoutinesMixin, PairingMixin, CareSchedulerMixin, Star):
             minutes = max(0, min(int(minutes or 0), 1440))
         except (TypeError, ValueError):
             return json.dumps({"success": False, "error": "minutes must be an integer from 0 to 1440"}, ensure_ascii=False)
-        # With task execution on, a policy change becomes a proposal. Doing it
-        # here (rather than refusing) means the model cannot lose the request by
-        # forgetting to call the other tool.
-        if self._bool_config("enable_task_execute", False) and normalized == "disable":
+        # R03: a suspension always becomes an approvable proposal, whatever the
+        # task-execution switch says. Only the restore path stays direct: the
+        # user asked for the app back, and holding it hostage would be worse.
+        if normalized == "disable":
             proposal = self._propose_explicit_task(
-                f"暂停 {package}", "suspend_app", {"package": package}, event=event,
+                f"暂停 {package}", "suspend_app", {"package": package, "minutes": minutes}, event=event,
             )
             return json.dumps(proposal, ensure_ascii=False)
         result = await self._execute_app_policy(package, normalized, minutes)
@@ -4248,18 +4343,24 @@ class PhoneAgentPlugin(RoutinesMixin, PairingMixin, CareSchedulerMixin, Star):
         # enable_task_execute is false. Only an explicit legacy opt-in allows
         # direct execution through phone_action.
         mutating_actions = {
-            "open_app", "close_app", "suspend_app", "unsuspend_app",
-            "suspend_video_apps", "unsuspend_video_apps",
+            "open_app", "close_app", "suspend_app",
+            "suspend_video_apps",
             "tap", "long_press", "swipe", "scroll", "input_text",
             "key_event", "lock_screen", "wake_screen", "home", "back",
         }
         if action in mutating_actions and not self._bool_config("allow_legacy_direct_phone_action", False):
+            # R03: the two policy suspensions are the only mutating actions the
+            # Personal phone performs, so they become an approvable proposal
+            # right here. Every other mutating action is refused with the tool
+            # that can actually do it.
+            if action == "suspend_app":
+                return json.dumps(self._propose_policy_suspension(action, package, event), ensure_ascii=False)
             return json.dumps({
                 "success": False,
                 "error_code": "approval_required",
-                "error": "use phone_task_propose instead: this action changes the phone and must be "
-                         "approved by the user on the device or in chat",
-                "next_tool": "phone_task_propose",
+                "error": "this action changes the phone and must be approved by the user; "
+                         "remote control runs on the Bot phone through phone_ui_task",
+                "next_tool": "phone_ui_task",
             }, ensure_ascii=False)
 
         kwargs = {
@@ -4458,10 +4559,12 @@ class PhoneAgentPlugin(RoutinesMixin, PairingMixin, CareSchedulerMixin, Star):
     @_tolerate_nested_args
     @_feature_gate("phone_screenshot")
     async def phone_screenshot(self, event: AstrMessageEvent, caption: str = "", **_kwargs: Any) -> str:
-        """Capture the phone screen and send the picture into this conversation.
+        """Capture the Bot phone's screen and send the picture into this conversation.
 
-        Use when the user asks what is on the phone screen, asks for a
-        screenshot, or when answering needs the current screen.
+        Use when the user asks what is on the Bot phone's screen, asks for a
+        screenshot of it, or when answering needs that screen. The Personal
+        phone never takes screenshots or shares its screen: it only senses,
+        reminds and suspends/restores apps.
 
         Args:
             caption(str): Optional short text to send together with the picture.
@@ -4476,8 +4579,17 @@ class PhoneAgentPlugin(RoutinesMixin, PairingMixin, CareSchedulerMixin, Star):
             return json.dumps({"success": False,
                                "error": "phone_screenshot currently requires control_backend=app"},
                               ensure_ascii=False)
-        result = await asyncio.to_thread(self.device_app.execute, "screenshot", {})
-        self._audit("phone_screenshot", success=bool(result.get("success")))
+        # R03: a screenshot is remote control, so it only runs on a Bot phone.
+        target = self._bot_backend()
+        if target is None:
+            return json.dumps({"success": False, "error_code": "bot_device_required",
+                               "error": "no Bot phone is paired; the Personal phone does not share its screen"},
+                              ensure_ascii=False)
+        if target.binding()[0] in self._ui_busy_devices:
+            return json.dumps({"success": False, "error_code": "device_busy",
+                               "error": "the Bot phone is running a task"}, ensure_ascii=False)
+        result = await asyncio.to_thread(target.execute, "screenshot", {}, expected_binding=target.binding())
+        self._audit("phone_screenshot", device_id=target.binding()[0], success=bool(result.get("success")))
         if not result.get("success"):
             return json.dumps({"success": False,
                                "error": result.get("error") or "screenshot failed",
@@ -5034,6 +5146,14 @@ class PhoneAgentPlugin(RoutinesMixin, PairingMixin, CareSchedulerMixin, Star):
             run.device_id = current_device
             approval.device_id = current_device
             run.summary["device_generation"] = self.device_app.binding()[1]
+        blocked = self._legacy_task_blocked(run)
+        if blocked:
+            approval.decide(False, reason=blocked)
+            run.transition(RUN_CANCELLED, error=blocked)
+            self._task_runs.save()
+            self._audit("task_rejected", run_id=run.run_id, approval_id=approval.approval_id,
+                        reason=blocked, source="chat")
+            return "这条任务只能由个人机执行感知或暂停/恢复类操作，现在已不能执行；请在 Bot 机上改用界面任务。"
         device_id = current_device
         approval.decide(True, reason="chat_approve")
         grant = ScopedGrant.issue(

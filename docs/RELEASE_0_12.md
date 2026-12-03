@@ -18,7 +18,7 @@
 | --- | --- |
 | R01 | 主动发信区分成功/宿主拒绝/超时/异常，警告失败不进宽限；强制暂停前必须有晚于宽限截止的新采样（强制探测，`reported_at > deadline`），缓存心跳不够格 |
 | R02/R06/R12 | 随 Operit 移除根除（模型自证确认、仅 Relay 报错、共享队列误领） |
-| R03 | 见上文「3」；`phone_observe`/`phone_usage`/`phone_location` 固定要求 `app` 后端 |
+| R03 | 见上文「3」；`phone_observe`/`phone_usage`/`phone_location` 走 `app` 后端（`phone_observe` 另保留 `adb` 诊断分支） |
 | R04 | Relay 入队/领取/完成先写盘成功再换内存（失败返回 503）；`idempotency_key` 去重；同设备重复提交结果幂等 |
 | R05 | 见上文「4」 |
 | R07 | 配对兑换后未注册（响应丢失/保存失败）可从面板对同一设备 ID 生成替换码恢复；校验同时查 Fleet 与 PairingStore |

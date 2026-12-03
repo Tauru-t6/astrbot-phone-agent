@@ -51,12 +51,19 @@ class CareSchedulerMixin:
                 return provider
         return None
 
+    def _autonomy_enabled(self) -> bool:
+        """Re-checked on every tick: the switches and the allowlist are live."""
+        return (self._enabled()
+                and self._bool_config("enable_autonomy_scheduler", True)
+                and not getattr(self, "_terminating", False))
+
     def _care_targets(self) -> list[dict[str, Any]]:
-        """Users the scheduler may evaluate: those with a recorded private session."""
+        """Users the scheduler may evaluate: authorized users with a recorded private session."""
+        allowed = self._allowed_users()
         targets: list[dict[str, Any]] = []
         for user_id, state in sorted(self._night_guard_states.items()):
             session = _text(state.get("session"), 240)
-            if session and ":FriendMessage:" in session:
+            if session and ":FriendMessage:" in session and user_id in allowed:
                 targets.append({"user_id": user_id, "umo": session})
         return targets
 
@@ -69,6 +76,8 @@ class CareSchedulerMixin:
         return 0 <= time.time() - float(reported) <= max_age
 
     async def _autonomy_tick(self) -> None:
+        if not self._autonomy_enabled():
+            return
         provider = self._companion_care()
         if provider is None:
             return
@@ -76,6 +85,10 @@ class CareSchedulerMixin:
         if not self._care_device_fresh():
             return
         for target in self._care_targets():
+            # The list above was built a moment ago, but an awaited step from
+            # an earlier iteration may have let the operator revoke this user.
+            if not self._autonomy_enabled() or target["user_id"] not in self._allowed_users():
+                return
             try:
                 result = await provider.evaluate_care(target["user_id"], target["umo"], "owner")
             except Exception as exc:

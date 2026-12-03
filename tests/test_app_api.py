@@ -456,11 +456,12 @@ class AppApiTests(unittest.IsolatedAsyncioTestCase):
         import base64 as _b64
         self.config["enable_screenshot_tool"] = True
         self.create_plugin()
+        bot = await self._register_bot()
         raw = b"\xff\xd8\xff\xe0fake-jpeg-bytes"
         payload = {"success": True, "output": {"format": "jpeg", "width": 8, "height": 6,
                                               "bytes": len(raw), "data_base64": _b64.b64encode(raw).decode()}}
         with patch.object(self.plugin, "_authorized", return_value=True), \
-                patch.object(self.plugin.device_app, "execute", return_value=payload) as call:
+                patch.object(bot, "execute", return_value=payload) as call:
             result = json.loads(await self.plugin.phone_screenshot(object(), caption="看看屏幕"))
             self.assertTrue(result["success"])
             self.assertEqual(result["bytes"], len(raw))
@@ -475,20 +476,21 @@ class AppApiTests(unittest.IsolatedAsyncioTestCase):
         import base64 as _b64
         self.config["enable_screenshot_tool"] = True
         self.create_plugin()
+        bot = await self._register_bot()
         with patch.object(self.plugin, "_authorized", return_value=True), \
-                patch.object(self.plugin.device_app, "execute",
+                patch.object(bot, "execute",
                              return_value={"success": True, "output": {"data_base64": "!!!not-base64!!!"}}):
             result = json.loads(await self.plugin.phone_screenshot(object()))
             self.assertFalse(result["success"])
         oversized = _b64.b64encode(b"x" * (2200001)).decode()
         with patch.object(self.plugin, "_authorized", return_value=True), \
-                patch.object(self.plugin.device_app, "execute",
+                patch.object(bot, "execute",
                              return_value={"success": True, "output": {"data_base64": oversized}}):
             result = json.loads(await self.plugin.phone_screenshot(object()))
             self.assertFalse(result["success"])
             self.assertIn("too large", result["error"])
         with patch.object(self.plugin, "_authorized", return_value=True), \
-                patch.object(self.plugin.device_app, "execute",
+                patch.object(bot, "execute",
                              return_value={"success": False, "error": "no shizuku"}):
             result = json.loads(await self.plugin.phone_screenshot(object()))
             self.assertFalse(result["success"])
@@ -541,17 +543,29 @@ class AppApiTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await response.get_json())["error_code"], "grant_required")
     # -- P1-E stage 4 routes
 
-    def _register(self):
-        self.plugin.device_app.registration = lambda: {"device_id": "dev-1"}
+    async def _register(self):
+        """Register the Personal phone through the real route so it has a role."""
+        response = await self.post("/device/register", {"device_id": "dev-1", "device_kind": "personal",
+            "base_url": "http://dev-1:8260", "app_version": "0.6.0"})
+        self.assertEqual(response.status_code, 200, await response.get_data(as_text=True))
         self.plugin.config["enable_task_execute"] = True
 
+    async def _register_bot(self, device_id="bot-1", version="0.6.0"):
+        """Register one Bot phone through the real route and return its backend."""
+        response = await self.post("/device/register", {"device_id": device_id, "device_kind": "bot",
+            "base_url": "http://" + device_id + ":8260", "app_version": version})
+        self.assertEqual(response.status_code, 200, await response.get_data(as_text=True))
+        return self.plugin._devices.backend(device_id)
+
     async def test_propose_waits_for_a_human(self):
-        self._register()
-        response = await self.post("/app/task/propose", {"goal": "回到桌面"})
+        await self._register()
+        self.config["task_execute_allowed_actions"] = "suspend_app,unsuspend_app"
+        self.config["app_aliases_json"] = json.dumps({"抖音": "com.ss.android.ugc.aweme"})
+        response = await self.post("/app/task/propose", {"goal": "暂停抖音"})
         self.assertEqual(response.status_code, 200, await response.get_data(as_text=True))
         body = await response.get_json()
         self.assertEqual(body["run"]["status"], "waiting_approval")
-        self.assertIn("home", body["approval"]["actions"])
+        self.assertEqual(body["approval"]["actions"], ["suspend_app"])
         self.assertGreater(body["approval"]["expires_at"], time.time())
 
     async def test_propose_without_device_is_rejected(self):
@@ -560,7 +574,7 @@ class AppApiTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(response.status_code, 409)
 
     async def test_reject_cancels_the_run(self):
-        self._register()
+        await self._register()
         proposed = await (await self.post("/app/task/propose", {"goal": "回到桌面"})).get_json()
         approval_id = proposed["approval"]["approval_id"]
         response = await self.post("/app/task/reject", {"approval_id": approval_id, "reason": "不要"})
@@ -571,15 +585,17 @@ class AppApiTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(run.status, "cancelled")
 
     async def test_approve_issues_a_grant_and_runs_once(self):
-        self._register()
-        proposed = await (await self.post("/app/task/propose", {"goal": "回到桌面"})).get_json()
+        await self._register()
+        self.config.update(task_execute_allowed_actions="suspend_app,unsuspend_app",
+                           app_aliases_json=json.dumps({"抖音": "com.ss.android.ugc.aweme"}))
+        proposed = await (await self.post("/app/task/propose", {"goal": "暂停抖音"})).get_json()
         approval_id = proposed["approval"]["approval_id"]
         with patch.object(self.plugin._task_executor, "execute", new=AsyncMock(side_effect=lambda run, **kw: run)) as execute:
             response = await self.post("/app/task/approve", {"approval_id": approval_id})
             self.assertEqual(response.status_code, 200, await response.get_data(as_text=True))
             self.assertEqual(execute.await_count, 1)
             grant = execute.await_args.kwargs["grant"]
-            self.assertIn("home", grant.actions)
+            self.assertEqual(grant.actions, ("suspend_app",))
             self.assertEqual(grant.source, "approval")
             again = await self.post("/app/task/approve", {"approval_id": approval_id})
             self.assertEqual(again.status_code, 409)
@@ -587,8 +603,10 @@ class AppApiTests(unittest.IsolatedAsyncioTestCase):
     # -- chat-side approval
 
     async def test_chat_approval_runs_the_pending_task(self):
-        self._register()
-        await self.post("/app/task/propose", {"goal": "回到桌面"})
+        await self._register()
+        self.config.update(task_execute_allowed_actions="suspend_app,unsuspend_app",
+                           app_aliases_json=json.dumps({"抖音": "com.ss.android.ugc.aweme"}))
+        await self.post("/app/task/propose", {"goal": "暂停抖音"})
         approval = next(iter(self.plugin._task_runs._approvals.values()))
         with patch.object(self.plugin._task_executor, "execute",
                           new=AsyncMock(side_effect=lambda run, **kw: run)) as execute:
@@ -598,7 +616,7 @@ class AppApiTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(approval.status, "approved")
 
     async def test_chat_noise_is_not_an_approval(self):
-        self._register()
+        await self._register()
         await self.post("/app/task/propose", {"goal": "回到桌面"})
         approval = next(iter(self.plugin._task_runs._approvals.values()))
         reply = await self.plugin._chat_task_decision(approval.subject, "今天天气不错")
@@ -606,7 +624,7 @@ class AppApiTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(approval.status, "pending")
 
     async def test_llm_plan_stays_pending_until_approval(self):
-        self._register()
+        await self._register()
         self.config.update(enable_llm_task_planner=True, task_execute_allowed_actions="open_app,home")
         provider = types.SimpleNamespace(text_chat=AsyncMock(return_value=types.SimpleNamespace(
             completion_text=json.dumps({"status": "ready", "steps": [{"action": "open_app", "args": {"package": "tv.danmaku.bili"}}, {"action": "home"}]}))))
@@ -622,7 +640,7 @@ class AppApiTests(unittest.IsolatedAsyncioTestCase):
             execute.assert_not_awaited()
 
     async def test_llm_clarification_does_not_create_approval(self):
-        self._register()
+        await self._register()
         self.config["enable_llm_task_planner"] = True
         self.plugin.context.get_using_provider = lambda **kw: types.SimpleNamespace(text_chat=AsyncMock(return_value=types.SimpleNamespace(
             completion_text='{"status":"needs_clarification","question":"哪一个应用？"}')))
@@ -631,7 +649,7 @@ class AppApiTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.plugin._task_runs.approvals(), [])
 
     async def test_llm_device_change_during_planning_is_rejected(self):
-        self._register()
+        await self._register()
         self.config["enable_llm_task_planner"] = True
         async def changed(**kw):
             self.plugin.device_app.registration = lambda: {"device_id": "replacement"}
@@ -642,7 +660,7 @@ class AppApiTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.plugin._task_runs.approvals(), [])
 
     async def test_model_unavailable_unknown_app_creates_no_active_run(self):
-        self._register()
+        await self._register()
         self.config["enable_llm_task_planner"] = True
         self.plugin.context.get_using_provider = lambda **kw: None
         response = await self.post("/app/task/propose", {"goal": "打开一个未知应用"})
@@ -650,19 +668,26 @@ class AppApiTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.plugin._task_runs.runs(), [])
 
     async def test_multistep_approval_counts_repeated_actions(self):
-        self._register()
+        await self._register()
+        self.config.update(enable_llm_task_planner=True, task_execute_allowed_actions="open_app,home")
+
+    async def _approve_multistep(self, via_chat):
         self.config.update(enable_llm_task_planner=True, task_execute_allowed_actions="open_app,home")
         rows=[{"action":"open_app","args":{"package":"tv.danmaku.bili"}}, {"action":"home"}, {"action":"open_app","args":{"package":"tv.danmaku.bili"}}]
         self.plugin.context.get_using_provider = lambda **kw: types.SimpleNamespace(text_chat=AsyncMock(return_value=types.SimpleNamespace(
             completion_text=json.dumps({"status":"ready","steps":rows}))))
-        for via_chat in (False,True):
-            proposed=await (await self.post("/app/task/propose",{"goal":"打开哔哩哔哩回桌面再打开"})).get_json()
-            with patch.object(self.plugin._task_executor, "execute", new=AsyncMock(side_effect=lambda run,**kw:run)) as execute:
-                if via_chat:
-                    await self.plugin._chat_task_decision(proposed["approval"]["subject"], "批准")
-                else:
-                    await self.post("/app/task/approve", {"approval_id":proposed["approval"]["approval_id"]})
-                self.assertEqual(execute.await_args.kwargs["grant"].max_steps,3)
+        with patch.object(self.plugin, "_legacy_task_blocked", return_value=""):
+            for via_chat in (False, True):
+                await self._approve_multistep(via_chat)
+
+    async def _approve_multistep(self, via_chat):
+        proposed = await (await self.post("/app/task/propose", {"goal": "打开哔哩哔哩回桌面再打开"})).get_json()
+        with patch.object(self.plugin._task_executor, "execute", new=AsyncMock(side_effect=lambda run, **kw: run)) as execute:
+            if via_chat:
+                await self.plugin._chat_task_decision(proposed["approval"]["subject"], "批准")
+            else:
+                await self.post("/app/task/approve", {"approval_id": proposed["approval"]["approval_id"]})
+            self.assertEqual(execute.await_args.kwargs["grant"].max_steps, 3)
 
     async def test_care_preview_always_forces_preview_for_allowed_private_target(self):
         self.config["allowed_user_ids"] = "owner"

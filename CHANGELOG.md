@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.12.1] - 2026-12-03
+
+Revision release addressing the 2026-12-03 recheck of 0.12.0. No new features.
+
+- Chat-initiated app suspensions always become approvable proposals: `phone_app_policy(disable)` and `phone_action(suspend_app)` create one regardless of `enable_task_execute` (0.12.0 pointed at `phone_task_propose`, which refused while the switch was off, leaving no approvable record). Proposals are bound to the asking user, device, action and package; restoring an app stays direct.
+- `phone_screenshot` executes only on the Bot phone and returns `bot_device_required` when none is paired; the Personal phone never receives a screenshot command from chat (R03).
+- Fixed-step tasks accept only suspend/restore on the Personal phone. `task_execute_allowed_actions` now defaults to `suspend_app,unsuspend_app`; proposals left over from earlier versions that contain control actions are refused at approval time.
+- Night guard: a live status probe counts only with the phone's own `reported_at`; a missing or far-future stamp never triggers a suspension and is no longer replaced by server receive time. A host `send_message` returning `None` is treated as not delivered (R01).
+- Relay: the plugin sends the stable `command_id` as `idempotency_key`, and the relay refuses the same key with different content or target (`idempotency_key_conflict`). Untargeted free-text tasks queued before this version are no longer claimed by any phone and expire on their own (R04, R12).
+- Bot schedules start only on a sample the phone took recently (`reported_at`), not one the server received recently (R10).
+- The care scheduler re-checks the plugin switch, the scheduler switch and the user allowlist on every tick and before each bridge call; an empty allowlist disables proactive care, matching the night guard (R15).
+- `tzdata` is declared for Windows (R17). Tool descriptions now match the role split, the READMEs no longer describe the retired Operit backend, and the `night_guard_packages` description matches the code.
+- Tests: 653 passed + 339 subtests; dashboard JS 15/15. See [0.12.1 release notes](docs/RELEASE_0_12_1.md).
+
 ## [0.12.0] - 2026-12-02
 
 Breaking: the Operit natural-language backend is removed entirely (`control_backend` is now `app` by default, `adb` remains diagnostic-only); `operit_task*` chat tools, dashboard task panels and the `trigger_workflow` ADB bridge are gone.

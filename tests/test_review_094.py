@@ -50,28 +50,31 @@ class RuntimeReviewTests(unittest.IsolatedAsyncioTestCase):
                 backend.record_device_status({"device_id": "phone-a", "reported_at": time.time(),
                                               "foreground_package": foreground, "screen_interactive": True})
 
-                def execute(action, args=None, timeout=None, **kwargs):
-                    nonlocal foreground
-                    if action == "quick_status":
-                        return {"success": True, "output": {"foreground_package": foreground, "screen_interactive": True}}
-                    writes.append(action)
-                    if action == "open_app":
-                        foreground = PACKAGE
+                policies = []
+
+                async def apply(package, action, **kwargs):
+                    self.assertEqual(kwargs.get("expected_binding"), backend.binding())
+                    policies.append(action)
+                    if action == "disable":
+                        # The switch flips while the first write is in flight.
                         self.config.update(update)
-                    elif action == "home":
-                        foreground = "com.test.launcher"
-                    return {"success": True}
+                    return {"success": True, "verified": True, "package": package}
 
                 run = module.PhoneTaskRun.new("synthetic", subject="user", device_id="phone-a")
                 run.add_step("observe")
-                run.add_step("open_app", {"package": PACKAGE})
-                run.add_step("home")
-                grant = module.ScopedGrant.issue(subject="user", device_id="phone-a", actions=["open_app", "home"],
-                    packages=[PACKAGE], max_steps=2, run_id=run.run_id)
+                run.add_step("suspend_app", {"package": PACKAGE})
+                run.add_step("unsuspend_app", {"package": PACKAGE})
+                grant = module.ScopedGrant.issue(subject="user", device_id="phone-a",
+                    actions=["suspend_app", "unsuspend_app"], packages=[PACKAGE], max_steps=2, run_id=run.run_id)
                 self.plugin._task_runs.add_grant(grant)
-                with patch.object(backend, "execute", side_effect=execute):
+                with patch.object(self.plugin, "_apply_app_policy", side_effect=apply):
                     result = await self.plugin._task_executor.execute(run, grant=grant, allow_active=True)
-                self.assertEqual(writes, ["open_app"])
+                # The planned second step is refused. The only later write is
+                # the executor's bound rollback, which lifts the suspension it
+                # just made and may run after the switch.
+                self.assertEqual(policies, ["disable", "enable"])
+                self.assertTrue(all(step.status != "done" for step in run.steps[2:]))
+                self.assertEqual(result.summary["rolled_back"], 1)
                 self.assertNotEqual(result.status, "done")
 
     async def test_bound_rollback_can_restore_after_task_switch_is_disabled(self):

@@ -1,107 +1,84 @@
 # Phone Control · AstrBot Phone Control Plugin
 
-[中文](README.md) · [Android App](https://github.com/Tauru-t6/astrbot-phone-agent-app) · [UI tasks and two devices](docs/UI_TASKS.md) · [App API v2](docs/APP_API_V2.md)
+[Project home](README.md) · [中文教程](README.zh-CN.md) · [UI tasks and two devices](docs/UI_TASKS.md) · [Changelog](CHANGELOG.md) · [0.12 upgrade notes](docs/RELEASE_0_12.md) · [App API v2](docs/APP_API_V2.md)
 
-Control an Android phone from AstrBot through **Phone Control / Phone Control Bot** or **OperitAI**. App mode executes structured commands through Shizuku and can optionally use a server model for bounded UI tasks. Operit mode uses its phone-side model and tools.
+Let AstrBot learn about and control an Android phone through chat. Plugin version **0.12.1**, with Android App **0.6.1**, which ships as two packages:
 
-**0.11.0 with App 0.5.0; physical-device acceptance is pending.** Adds verified result fields, parameterized saved tasks, reusable verified selectors, fresh-approval continuation, and finite Bot schedules. Optional QR pairing issues revocable device credentials; the dashboard JWT stays on the server. Opt-in screenshot/OCR assistance still selects grounded nodes. The personal App keeps its clean home screen and distinguishes health-sync attempts from successful uploads. Login, payments, sending/publishing, deletion and permission grants require manual handoff. See [setup](docs/UI_TASKS.md) and [release verification scope](docs/RELEASE_0_11.md).
+- **Personal (Phone Control)**: installed on your main phone. It handles sensing, reminders and the night guard. It reports battery, foreground app and usage time, syncs Health Connect data, forwards notifications, creates reminders, and warns, suspends and restores apps when you watch videos late at night. **It does not accept remote control**: no screenshots, screen reading, taps, swipes or typing, and no UI automation.
+- **Bot (Phone Control Bot)**: installed on a phone dedicated to the Bot. It is the only device that executes remote control and approved UI tasks: opening apps, tapping nodes, typing approved text, scrolling and going back.
 
-Install **Phone Control** on your personal phone and the separate **Phone Control Bot** on the Bot's phone. The Bot APK has its own package/storage and excludes the Health Connect SDK, health permissions, readers and sync implementation. Roles route tasks to their chosen device; an offline Bot phone never falls back to the personal phone. Roles do not create separate account security boundaries. See the [setup and limitations](docs/UI_TASKS.md).
+The two packages have separate package names and can be installed side by side. The split exists because a main phone holds chat history, payments and health data and should not also expose a remote-control surface. Automation that acts on the screen runs on a separate device, so a mistake there does not affect your main phone.
 
-Version 0.9.1 fixes task device binding, durable grant budgets, strict verification
-and cancellation recovery. Reissue legacy grants and update the relay when using
-device-bound task fallback. App 0.3.26 and Phone Companion Context 0.3.0 remain
-compatible. See [upgrade notes](docs/REVIEW_FIXES_0_9_1.md).
+`control_backend` has two values only: `app` (the default and the only product mode) and `adb` (diagnostics only). The legacy values `phone_buddy`, `native_app` and `own_frontend` are treated as `app`, and any other unrecognised value also falls back to `app`. When upgrading from 0.11 or earlier, an old backend value left in the configuration is likewise treated as `app`, so no extra migration is needed.
 
-The default control backend is Operit. Set `control_backend=app` for the standalone App, or `control_backend=operit` for OperitAI. The server does not need a persistent ADB connection, and the phone does not need to stay connected to a computer.
+Android App: [AstrBot Phone Agent App](https://github.com/Tauru-t6/astrbot-phone-agent-app).
 
-| | App mode | OperitAI mode |
+## What each phone can do
+
+| Capability | Main phone (Personal) | Bot phone (Bot) |
 | --- | --- | --- |
-| Phone endpoint | AstrBot Phone Agent App, normally port `8260` | Operit External HTTP, normally port `8094` |
-| Execution | Structured commands and optional server-model decisions grounded in current UI nodes | Phone-model screen reasoning and tool calls |
-| Supports | Status, app control, approved UI tasks, usage, location, notifications, policies, personal reminders/health and a separate Bot device | Screen-aware tasks, taps, swipes, text input and workflows |
-| UI task boundary | One approved app and device, exact allowed texts, at most 8 actions by default (configurable to 12), manual sensitive steps | Operit configuration and approval policy |
-| Phone model | Not required | A working model with tool calling is required |
-
-Legacy backend aliases `phone_buddy`, `native_app`, and `own_frontend` map to `app`; `operitai` and `operit_ai` map to `operit`. `adb` remains diagnostic-only.
-
-## LLM planning and Private Companion 7.x
-
-Version 0.9.0 adds optional bounded multi-step LLM planning and Phone Companion Context 0.3.0 for Private Companion 7.x. Enable `enable_llm_task_planner` to generate ordered proposals; existing action allowlists, approval and per-step verification still apply. Unknown apps or ambiguous goals return a clarification. Care uses the matching private conversation, respects recent activity and suppresses repeated messages. See [compatibility and settings](docs/PRIVATE_COMPANION_719_ADAPTATION.md) and [physical-device validation](docs/PHYSICAL_DEVICE_VALIDATION.md).
-
-## Local optimization changes
-
-- Private chat task approvals depend on task execution and user authorization, independently of the night guard.
-- The dashboard can create phone reminders. Retrying a failed submission retains the request ID, refreshes preserve unsaved settings, and busy actions suppress duplicate submissions. Automatic polling pauses while the page is hidden.
-- Device commands recheck the master switch, App backend, feature switches and protected packages. `phone_action(screen_text)` also respects observation settings and group privacy.
-- Operit timeouts, interrupted responses and explicit rejections are not automatically replayed through Relay. Only a definite connection failure permits automatic fallback; check the phone state before manually retrying an uncertain result.
-- Background retries enforce the backend, task state and concurrency budget. Failed notification persistence is retryable. Tasks, reminders and notifications share atomic JSON writes, and audit reads inspect only a bounded log tail.
-- Relay result submissions and renewals require a current claim lease, and claimed tasks count towards capacity. Idle polls no longer write state. Short transport budgets also bound device command deadlines; post-action verification rejects older observations. Failed policy renewals or early restores preserve the original expiry timer.
-
-See the [optimization report](docs/OPTIMIZATION_REPORT.md) for implementation and validation details.
+| Status, battery, foreground app, usage | Yes | Yes |
+| Health Connect sync, notification forwarding, local reminders | Yes | No (the Bot build has no health SDK or notification access) |
+| Night guard (warn, suspend and restore video apps) | Yes | No |
+| Chat reminders (delivered back to the original conversation) | Yes | No |
+| Fixed actions (`phone_action`) | Sensing and suspend/restore only | Not through this tool; uses UI tasks |
+| UI tasks (observe, choose, execute, verify) | Propose and approve | Execute (the only executor) |
+| Screenshot, screen reading, tap, swipe, input | Rejected on the phone and on the server | Yes (dangerous actions need on-device confirmation) |
+| Saved tasks, resumed runs, Bot schedules | Propose and approve | Execute |
+| QR pairing and device self-check | Yes | Yes |
 
 ## 1. Architecture
 
 ```text
-Chat platform -> AstrBot -> Phone Agent plugin
-                           |
-                           +-> LAN/Tailscale -> App command HTTP -> Android + Shizuku
-                           |
-                           +-> Tailscale -> Operit HTTP -> Operit model + tools + Shizuku
-                           |
-                           +-> Optional relay <- phone polls, executes and reports
+Chat platform -> AstrBot -> astrbot_plugin_phone_agent
+                         |-- Main phone (Personal): status/health/notifications/reminders + night guard
+                         \-- Bot phone (Bot): approved UI tasks
+                               \-- direct connection failed -> Relay -> phone polls
 
-QQ / another chat platform -> AstrBot model and enabled plugins
-Xiaomi Fitness -> server-side xiaomi-sync -> SQLite -> phone_health
-Xiaomi Fitness -> Health Connect -> Phone Agent App -> latest summary -> phone_health
+Xiaomi Fitness -> Health Connect -> Personal App -> health snapshot --+
+               \-> standalone xiaomi-sync -> SQLite ------------------+-- phone_health (one source at a time)
 ```
 
-Health data is separate from phone control. Plugin 0.9.3 and App 0.3.28 add a selectable Health Connect source, while the server-side `xiaomi-sync` deployment (the `xiaomi-health-sync` repository) remains available as a SQLite source. `phone_health` selects one source per query; it never adds their metrics together. An independent Android Health Bridge is not required.
+Chat happens in QQ or another AstrBot conversation. The App only handles the device side. Phone control, chat and health sync are three separate paths; health queries do not need the server to keep an ADB connection.
+
+Each phone registers separately, and the plugin stores registration, status and task routing per device. If the Bot phone is offline, the plugin never falls back to the main phone.
 
 ## 2. Prerequisites
 
-- A Linux server running AstrBot.
-- Tailscale installed on both the server and the phone, joined to the same tailnet.
-- The selected phone endpoint: AstrBot Phone Agent App or OperitAI.
-- Shizuku installed and running on the phone.
-- Shizuku access granted to the selected phone app's tools or workflows.
-- For Operit mode, at least one working chat model configured in Operit. Verify that it can answer and call tools from a normal Operit chat before enabling remote control.
-- AstrBot 4.22 or newer.
-- For optional health queries, either Xiaomi Fitness writing to Health Connect plus Phone Agent App, or a separate server-side `xiaomi-sync` deployment.
+- A server running AstrBot 4.22 or newer (4.25+ recommended for the dashboard features).
+- The Personal build on your main phone, the Bot build on the Bot's phone, and Shizuku on both.
+- Phones and server that can reach each other over a trusted LAN or the same Tailscale tailnet. A Relay can be deployed as a fallback (see “Relay fallback deployment”).
+- Shizuku started on each phone and authorized for the matching App. On the main phone, Shizuku is needed only for night-guard suspend/restore; nothing else there requires it.
 
-For App mode, install [AstrBot Phone Agent App](https://github.com/Tauru-t6/astrbot-phone-agent-app). For Operit mode, install [Operit](https://github.com/AAswordman/Operit), configure a working model, and enable External HTTP. Names such as `PHONE_TAILSCALE_IP`, `<astrbot-data>`, and `YOUR_ASTRBOT_USER_ID` below are placeholders; never copy a real private address, token, or password into this document.
-
-The phone can use Wi-Fi or mobile data. Either phone HTTP endpoint works through Tailscale without an ongoing wireless ADB connection. A LAN-only App installation can use a local route; Tailscale provides a route after the phone leaves that LAN. Shizuku may need to be started again after a phone reboot.
+Phones may use Wi-Fi or mobile data. Shizuku normally has to be started again after a phone reboot.
 
 ## 3. Configure Tailscale
 
-Use the order server -> phone -> connectivity test.
+Use Tailscale when the server and the phones are not on the same LAN. Work in the order server, phone, connectivity test.
 
 ### 3.1 Install on the server
-
-Use the official Tailscale installation method. For example, on Debian/Ubuntu:
 
 ```bash
 curl -fsSL https://tailscale.com/install.sh | sh
 sudo tailscale up
 ```
 
-Complete browser authorization, then run:
+Complete the browser authorization, then run:
 
 ```bash
 tailscale status
 tailscale ip -4
 ```
 
-Expected result: the server appears in the device list with a `100.x.y.z` address.
+The server should appear in the device list with a `100.x.y.z` address.
 
 ### 3.2 Install on the phone
 
 1. Install Tailscale on the phone.
-2. Sign in to the same account/tailnet as the server.
-3. Enable the Tailscale VPN.
-4. Allow Tailscale to run in the background so Android battery management does not disconnect it.
-5. Record the phone's `100.x.y.z` address.
+2. Sign in with the same account or tailnet as the server.
+3. Turn on the Tailscale VPN.
+4. Allow Tailscale to run in the background in the system battery settings, or it may disconnect when the screen locks or mobile data is in use.
+5. Note the phone's `100.x.y.z` address.
 
 ### 3.3 Verify connectivity
 
@@ -111,142 +88,24 @@ From the server:
 tailscale ping PHONE_TAILSCALE_IP
 ```
 
-Expected result: `pong from ...`. If the server cannot reach the phone, check the phone VPN state, Android battery restrictions, and tailnet ACLs.
+Seeing `pong from ...` means the path works. If only the phone can reach the server, check whether Tailscale is running on the phone, whether battery savings paused the VPN, and whether the tailnet ACL allows the two devices to reach each other.
 
-The phone may switch between Wi-Fi and mobile data. It does not need to share a LAN with the server. Keep the real address out of public repositories.
+Never put a real Tailscale address in a public repository.
 
-## 4. Configure the phone backend and Shizuku
+## 4. Install the AstrBot plugin
 
-Start Shizuku for either mode, then follow the App subsection or all three Operit subsections. An open HTTP port alone cannot execute phone tasks.
+Before installing, confirm AstrBot is running and that you know its data directory, written as `<astrbot-data>` below.
 
-### 4.1 Start Shizuku
+You can also install **Phone Control** from the AstrBot plugin market, or from the GitHub repository address.
 
-1. Enable Android Developer options.
-2. Start Shizuku using one of the methods shown in the Shizuku app. Android 11+ can usually use Wireless debugging pairing; a temporary computer connection also works.
-3. Verify that Shizuku says it is running.
-4. In App mode, use **Paper / 纸笺 -> Permissions / 权限管理 -> Request Shizuku permission**. In Operit mode, trigger a Shizuku-backed feature and allow its permission request.
-5. Confirm that the selected app appears in Shizuku's authorized apps. Authorizing one backend does not authorize the other.
-
-Wireless debugging here is only a way to start Shizuku. It is not the AstrBot server control path. Shizuku normally needs to be started again after reboot.
-
-### 4.2 App mode setup
-
-Install the App release and let its foreground connection service run. App 0.5.0 can use the optional 120-second QR pairing flow with a dedicated device credential. Paired devices currently use direct commands, without the shared Relay secret. Existing clients can still open **我的 -> 服务器连接** and enter the plugin route base URL, Dashboard JWT and phone command token matching `app_shared_token`. Save and test the plugin connection. Chat stays in QQ or another AstrBot conversation; the current App has no chat UI and needs no chat API credentials. Configure ordered LAN/Tailscale endpoints on the plugin:
-
-```json
-{
-  "control_backend": "app",
-  "app_shared_token": "YOUR_RANDOM_PHONE_COMMAND_TOKEN",
-  "app_direct_urls": "http://PHONE_LAN_IP:8260,http://PHONE_TAILSCALE_IP:8260",
-  "allowed_user_ids": "YOUR_ASTRBOT_USER_ID"
-}
-```
-
-The public App contains no preset service URL or credentials. Its closed command set includes taps, long presses, swipes, scrolling, text input and key events with explicit parameters and on-device confirmation. Plugin 0.10.0 and App 0.4.0 add approved single-app UI tasks through `phone_ui_task`; `phone_task_status` reports progress and explicitly requested result fields. Results contain 1–10 independently verified titles and optional author/duration/URL values; missing optional fields are null. Saved tasks and resumed attempts always need fresh approval; Bot schedules have separate finite standing consent. `phone_observe` remains a structured device-status read, and screenshot/OCR assistance requires both a server switch and explicit task consent.
-
-For UI tasks, enable `enable_ui_tasks`, `enable_task_execute` and `enable_observe_tool`, configure `ui_task_allowed_packages`, and optionally select `ui_task_provider_id`. The model receives visible page-node text. On the execution device, manually enable the Phone Control input method; it is temporarily selected for text input, then restoration of the previous input method is attempted. Continuous execution also requires explicit opt-in to the **Read UI nodes** and **Operate UI** no-confirmation switches. Both default off. This trusts the connected server for those command types; server-side full task approval remains separate. See [UI tasks](docs/UI_TASKS.md).
-
-| App field | What to enter |
-| --- | --- |
-| Plugin address | Full plugin route base, normally `https://astrbot.example/api/plug/astrbot_plugin_phone_agent` |
-| Plugin Token | AstrBot Dashboard token/JWT accepted by its plugin router |
-| Phone control Token | Random secret matching `app_shared_token` |
-| Relay address and Token | Optional; matching the plugin's relay address and secret |
-
-Include your reverse proxy's path prefix where applicable. The App appends `/app/state` and other paths to the plugin base; do not enter a specific route such as `/app/state` as the base URL. Plugin Dashboard JWTs and the shared phone command token are not interchangeable.
-
-The settings UI never echoes stored secrets. Empty replacement fields preserve existing credentials. **Save and test connection** saves edits before testing; **Test saved connection** uses the saved configuration when the form is unchanged. The local name/avatar settings affect display and do not replace a server persona or chat identity.
-
-Allow background operation and notification permission for reminders. App usage queries require Android Usage access; location requires location permission and enabled system location services. Sensitive commands may wait for the App's confirmation dialog: only explicit approval executes them, and dismissing rejects them.
-
-Configured `app_direct_urls` are ordered and precede addresses announced during registration. Put LAN before Tailscale when it is your preferred route. Up to eight unique addresses are considered. Each candidate receives a health check of up to three seconds; direct attempts and relay fallback share one command timeout budget. Transport retries reuse the command ID, which the new App deduplicates. A matching phone result with `success=false` is final and is not replayed through another endpoint.
-
-The command API includes status, app launch/close, foreground app, home/back, lock/wake, screenshot, screen text, location, usage, app restrictions, notifications and ping. Dedicated tools/API routes expose actions where appropriate; not every command is a `phone_action` argument. App requests never silently fall back to ADB. See [App API v2](docs/APP_API_V2.md).
-
-### 4.3 Configure an Operit model
-
-Add at least one working model in Operit's provider/model settings. The exact UI varies, but normally requires:
-
-- API type or compatible protocol, such as OpenAI Compatible.
-- API Base URL.
-- API Key.
-- Model name.
-
-Choose a model with tool/function-calling support. Run two tests:
-
-1. Send “reply with OK only” in a normal Operit chat.
-2. Send “read the phone battery only; do not modify anything” and verify that a tool is called.
-
-If test 1 fails, check the endpoint, Key, and model name. If test 1 works but test 2 fails, the model may not support tools, tools may be disabled, or Shizuku may not be authorized.
-
-### 4.4 Enable Operit External HTTP calls
-
-In Operit, open:
-
-```text
-Settings -> Data and permissions -> External HTTP calls
-```
-
-1. Enable the service.
-2. Keep the default port `8094`, or use the same custom port everywhere else.
-3. Copy the displayed Bearer Token.
-4. Allow Operit to run in the background and remove strict battery restrictions.
-5. The base URL is normally:
-
-   ```text
-   http://PHONE_TAILSCALE_IP:8094
-   ```
-
-The discovery endpoint is:
-
-```text
-http://PHONE_TAILSCALE_IP:8094/.well-known/agent-card.json
-```
-
-`/api/health` and `/api/external-chat` require the Bearer Token.
-
-### 4.5 Verify Operit from the server
-
-Check the Agent Card:
-
-```bash
-curl --max-time 10 \
-  "http://PHONE_TAILSCALE_IP:8094/.well-known/agent-card.json"
-```
-
-Expected result: JSON containing `Operit`, `protocolVersion`, or `/a2a`.
-
-Then test the authenticated health endpoint without putting the Token in shell history:
-
-```bash
-read -rsp "Operit Token: " OPERIT_TOKEN
-printf '\n'
-curl --max-time 10 \
-  -H "Authorization: Bearer $OPERIT_TOKEN" \
-  "http://PHONE_TAILSCALE_IP:8094/api/health"
-unset OPERIT_TOKEN
-```
-
-Expected result: HTTP 200 with an enabled service. `401 Unauthorized` means the Token is wrong; connection refused means the service is not listening; timeout usually indicates Tailscale, battery management, or a stuck Operit service.
-
-## 5. Install the AstrBot plugin
-
-Before installation, verify AstrBot is running and identify its data directory, written as `<astrbot-data>` below.
-
-You can also install `https://github.com/Tauru-t6/astrbot-phone-agent` through AstrBot's plugin manager and reload the plugin there.
-
-### 5.1 Install from a GitHub ZIP
+### 4.1 Install from a GitHub ZIP
 
 1. Open <https://github.com/Tauru-t6/astrbot-phone-agent/releases>.
-2. Download the latest Release source ZIP.
+2. Download the Source code ZIP of the latest release.
 3. Rename the extracted directory to `astrbot_plugin_phone_agent`.
-4. Copy it to:
+4. Copy it to `<astrbot-data>/plugins/astrbot_plugin_phone_agent`.
 
-```text
-<astrbot-data>/plugins/astrbot_plugin_phone_agent
-```
-
-The correct structure is:
+The correct layout is:
 
 ```text
 <astrbot-data>/plugins/astrbot_plugin_phone_agent/
@@ -264,16 +123,14 @@ The correct structure is:
 └── README.en.md
 ```
 
-Copy the entire plugin directory when installing or upgrading so that internal modules are included. An extra `astrbot-phone-agent-main` directory prevents AstrBot from loading the plugin correctly.
+Copy the whole plugin directory when installing or upgrading. A path such as `astrbot_plugin_phone_agent/astrbot-phone-agent-main/main.py` means an extra directory level, and AstrBot will not load the plugin correctly.
 
-### 5.2 Install with Git (recommended)
+### 4.2 Install with Git (recommended)
 
 ```bash
 cd <astrbot-data>/plugins
 git clone https://github.com/Tauru-t6/astrbot-phone-agent.git astrbot_plugin_phone_agent
 ```
-
-Restart AstrBot. The plugin uses standard-library modules and packages already supplied by AstrBot, including Quart. Run it inside AstrBot's environment rather than launching `main.py` as a standalone service.
 
 To update later:
 
@@ -282,7 +139,9 @@ cd <astrbot-data>/plugins/astrbot_plugin_phone_agent
 git pull --ff-only
 ```
 
-### 5.3 Restart and inspect logs
+The plugin needs no additional Python dependencies.
+
+### 4.3 Restart and check the logs
 
 For an AstrBot systemd user service:
 
@@ -292,95 +151,170 @@ systemctl --user --no-pager status astrbot.service
 journalctl --user -u astrbot.service -n 100 --no-pager
 ```
 
-Use the matching restart method for Docker, a hosting panel, or manual startup.
+For Docker, a hosting panel or manual startup, restart AstrBot the matching way.
 
-Use the actual unit name if yours differs. `systemctl --user` must run as the account that owns AstrBot; it is different from a system-level `sudo systemctl` service. Preserve configuration and state files when updating source code.
+`systemctl --user` must be run as the user that owns AstrBot. If your unit has a different name, find it with `systemctl --user list-units --type=service`. If you see “Failed to connect to bus”, check the user service session. To keep it running after you disconnect over SSH, have an administrator enable linger for that user.
 
-Expected log entries include:
+When loading succeeds, the log shows the plugin name and the registered tools, for example `phone_action` and `phone_reminder`. The exact log format varies between AstrBot versions. Optional tools are governed by their `enable_*` switches; even if the host reports that a tool was discovered, its feature still has to be turned on.
 
-```text
-Loading plugin astrbot_plugin_phone_agent
-Added llm tool: operit_task
-Added llm tool: phone_observe (disabled by default; enable `enable_observe_tool` before it can call Operit to inspect the current app)
-Added llm tool: phone_location
-Added llm tool: phone_app_policy
-Plugin astrbot_plugin_phone_agent (...)
-```
+### 4.4 Windows
 
-If imports fail, verify the AstrBot version and ensure the plugin runs inside AstrBot's Python environment.
+The plugin is pure Python and AstrBot runs on Windows directly. The plugin directory is `<astrbot-data>\plugins\astrbot_plugin_phone_agent`. The `.service` templates bundled with Relay and xiaomi-sync do not apply on Windows; use Task Scheduler or NSSM instead and pass settings through environment variables. ADB diagnostics need `adb.exe` on the `PATH`.
 
-## 6. Open the WebUI
+## 5. Configure the plugin
 
-1. Sign in to AstrBot Dashboard.
-2. Open Plugins.
-3. Select `astrbot_plugin_phone_agent`.
-4. Open “Phone Control” from its plugin Pages.
-5. Select App or Operit in Settings, save, then click Refresh and **Test current backend**.
-
-The page provides:
-
-- Selected-backend online status and an explicit connection test.
-- App/Operit mode selection with backend-specific fields: App direct URLs/shared command Token or Operit URL/Token, plus the user allowlist.
-- App alias JSON editing.
-- On-demand app policies and default target-app settings; no background polling.
-- Start/stop controls for temporary restrictions with automatic restore.
-- One-shot location lookup.
-- Health summary, background tasks, reminders, and recent audit records.
-- Reminders can be cancelled and the page supports 15-second auto-refresh. The old task cancel/retry buttons currently lack matching Web routes; use `operit_task_cancel` and `operit_task_retry` in chat for those actions.
-- Background task metadata is persisted in `tasks_path`; tasks interrupted by an AstrBot restart are marked as interrupted.
-
-The page uses AstrBot Dashboard authentication. The Operit Token is shown only as configured/not configured and is never echoed.
-
-The same rule applies to App tokens: an empty replacement field preserves the configured secret. Feature flags, storage paths, detailed timeouts and relay settings are available in AstrBot's native plugin configuration. The old `adb` backend remains for diagnostics; it is not a normal mode selection.
-
-If it reports that the plugin page bridge is unavailable, verify `pages/phone-control/index.html`, hard-refresh the browser, and restart AstrBot. The page source must load `/api/plugin/page/bridge-sdk.js`.
-
-## 7. Configure the plugin
-
-Use the Phone Control page or AstrBot's native plugin configuration. Start with the minimum required values:
+You can use AstrBot's native plugin configuration page or the Phone Control dashboard. Start with the three required values:
 
 ```json
 {
   "enabled": true,
-  "control_backend": "operit",
-  "operit_base_url": "http://PHONE_TAILSCALE_IP:8094",
-  "operit_token": "YOUR_OPERIT_TOKEN",
+  "control_backend": "app",
   "allowed_user_ids": "YOUR_ASTRBOT_USER_ID",
-  "use_private_companion_auth": false
+  "app_shared_token": "a random string"
 }
 ```
 
-At minimum configure:
+- `control_backend`: keep the default `app`. `adb` is for diagnostics only and does not provide UI tasks.
+- `allowed_user_ids`: the chat platform user IDs allowed to use the phone tools, separated by commas. If it is empty and `use_private_companion_auth` is off, the phone tools reject everyone.
+- `app_shared_token`: the shared secret between the plugin and the phone App. Generate a random value, for example with `openssl rand -hex 32`, and do not use anything easy to guess.
 
-- `operit_base_url`: the phone Tailscale address plus `:8094`.
-- `operit_token`: the Bearer Token shown by Operit.
-- `allowed_user_ids`: AstrBot account IDs allowed to control the phone, separated by commas.
-- `phone_location` reads one location fix on demand; high-accuracy fixes and address lookup require explicit confirmation.
+The user ID is the sender ID that the chat platform passes to AstrBot. For QQ OneBot it is normally the QQ number; other platforms may use an openid. You can find it in AstrBot's receive logs.
 
-This ID is the sender ID supplied by the chat platform. For QQ OneBot it is normally the QQ number; other platforms may use an openid. Check `user_id` or sender ID in AstrBot receive logs.
+### 5.1 Common settings
 
-Validate in this order after saving:
+| Setting | Purpose and default |
+| --- | --- |
+| `enabled` | Master switch, default `true` |
+| `control_backend` | `app` (default) or `adb` (diagnostics) |
+| `allowed_user_ids` | Chat user allowlist, empty by default |
+| `use_private_companion_auth` | Reuse Private Companion authorization when the allowlist is empty, default `false` |
+| `app_shared_token` | Shared secret for reaching the phone command service, empty by default |
+| `app_direct_urls` | Comma-separated ordered list of App endpoints, empty by default; configured endpoints take precedence over the addresses the App registers |
+| `app_command_timeout_seconds` | Total wait for one App command, default 200 seconds, clamped to 10–300 at runtime |
+| `app_aliases_json` | Map of app names to package names, default `{}` |
+| `group_allowed_tools` | Tools allowed in group chats, default `phone_action,phone_task_propose,phone_app_policy,phone_reminder`; health, location, notification, screenshot, audit and observation tools are private-chat only |
+| `app_state_path` | Latest 100 App timeline events, default `data/plugin_data/astrbot_plugin_phone_agent/phone_agent_app_state.json` |
+| `reminders_path` | Reminders and idempotency receipts, default `data/plugin_data/astrbot_plugin_phone_agent/phone_agent_reminders.json` |
+| `policy_state_path` | App policies and restore times, default `data/plugin_data/astrbot_plugin_phone_agent/phone_agent_policies.json` |
+| `notification_path` | Notifications forwarded by the App, default `data/plugin_data/astrbot_plugin_phone_agent/phone_agent_notifications.json` |
+| `audit_log_path` | Action metadata audit, default `data/plugin_data/astrbot_plugin_phone_agent/phone_agent_audit.jsonl` |
+| `screenshot_dir` | Where screenshots are kept, empty by default (the plugin data directory); the newest 20 files are kept |
+| `task_runs_path` | Task run history, empty by default (the plugin data directory) |
 
-1. WebUI shows the Token as configured.
-2. Test Operit succeeds and shows the Operit version.
-3. Refresh Health and check the selected source, record dates and freshness. No health data is expected until Health Connect uploads or a SQLite database is configured.
-4. If phone observation is needed, first set `enable_observe_tool=true`, then in an authorized private chat send:
+Relative paths are resolved below AstrBot's `data/plugin_data/astrbot_plugin_phone_agent/`; only absolute paths are written elsewhere. Reminder, timeline, notification and task files can contain personal text. Do not commit them to Git.
 
-   ```text
-   Observe the phone only; do not click or type
-   ```
+Example for `app_direct_urls`: `http://phone-lan.example:8260,http://phone-tailnet.example:8260`. Up to the first 8 unique addresses are used; put the LAN address before the Tailscale address. The plugin health-checks the candidates in order (up to about 3 seconds each), and direct attempts and Relay share one command timeout budget.
 
-5. Then test a low-risk action:
+## 6. Connect the phones
 
-   ```text
-   Open Android Settings
-   ```
+### 6.1 Start Shizuku and grant access
 
-6. Finally test a Shizuku-backed action on a known test app.
+1. Enable Developer options on the phone.
+2. Start Shizuku using one of the methods shown in the Shizuku app. Android 11 and newer can usually pair through Wireless debugging; a temporary computer connection also works.
+3. Return to the Shizuku home screen and confirm that it shows as running.
+4. Open the matching App (Personal on the main phone, Bot on the Bot phone), trigger a feature that needs Shizuku and allow the permission request.
+5. In Shizuku's authorized apps list, confirm that the App is listed.
 
-Do not use messages, comments, deletes, uninstallations, or payments as the first test.
+Wireless debugging is only a way to start Shizuku. It is not the server's control path; the phone and server communicate over HTTP.
 
-If you explicitly want to reuse Private Companion authorization:
+### 6.2 QR pairing (recommended)
+
+QR pairing gives each phone its own revocable device credential and keeps the dashboard login token (Dashboard JWT) on the server. The pairing gateway has to be enabled first:
+
+```json
+{
+  "enable_device_pairing": true,
+  "pairing_bind_host": "100.64.0.10",
+  "pairing_port": 8766,
+  "pairing_public_url": "http://100.64.0.10:8766"
+}
+```
+
+| Setting | Purpose and default |
+| --- | --- |
+| `enable_device_pairing` | Enable the one-time QR pairing gateway, default `false` |
+| `pairing_bind_host` | Address the gateway listens on, default `127.0.0.1`; the server's Tailscale address is recommended |
+| `pairing_port` | Gateway port, default `8766` |
+| `pairing_public_url` | Gateway address the phone can reach, empty by default, for example `http://100.x.x.x:8766` |
+| `pairing_upstream_url` | Local plugin address the gateway forwards to, default `http://127.0.0.1:6185/api/plug/astrbot_plugin_phone_agent` |
+
+Steps:
+
+1. Confirm that the phone can reach `pairing_public_url`, that the port is free, then save the configuration and reload the plugin.
+2. Sign in to the AstrBot dashboard, open the Phone Control dashboard, choose “Scan to connect a phone”, select the device role (`personal` or `bot`) and generate a pairing code.
+3. Scan the code with the matching App, or paste the full pairing text shown by the dashboard. Check the server address and the device role before confirming.
+4. The pairing code is **valid for 120 seconds and can be used once**. Generate a new one after it expires.
+
+Public addresses must use HTTPS. Pairing over plain HTTP accepts only loopback, LAN or Tailscale addresses. If the gateway is bound to a loopback address, the phone has to reach it through a proxy and cannot connect to `127.0.0.1` directly.
+
+After pairing you can revoke a device individually from the dashboard. A revoked device has its later requests and task steps rejected and must be paired again. If a pairing code was redeemed but the device never finished registering (for example because the response was lost), generate a new code for the same device ID in the dashboard to recover.
+
+### 6.3 Manual entry (fallback)
+
+The traditional method still works. In the App, open “我的 → 服务器连接” (Server connection) and enter three values:
+
+| Field | What to enter |
+| --- | --- |
+| Plugin address | `http://<your server>:6185/api/plug/astrbot_plugin_phone_agent` |
+| Plugin token | The Dashboard JWT obtained after signing in to the AstrBot dashboard |
+| Phone shared token | `app_shared_token` from the plugin configuration |
+
+Enter the plugin address up to `astrbot_plugin_phone_agent`; do not add a specific path such as `/app/state`. If you use a reverse proxy, include its path prefix.
+
+Since App 0.6.0, every token records the server origin it belongs to (scheme, host and port). If the server address changes and no new token is entered, the App clears the old credentials instead of sending them to the new address. This is deliberate, to prevent token leaks. Pair again or re-enter the token after changing the address.
+
+### 6.4 Grant permissions per build
+
+The two builds have different features and need different permissions.
+
+| Permission | Personal (main phone) | Bot (Bot phone) |
+| --- | --- | --- |
+| Shizuku | Needed for night-guard suspend/restore | Needed for UI tasks |
+| Notification access | Needed to query notifications (`phone_notifications`) | Not needed |
+| Location | Needed to read the location (`phone_location`) | Not needed |
+| Usage access | Needed to read usage time (`phone_usage`) | Optional |
+| Health Connect | Needed for health sync | Not applicable |
+| Background operation | Recommended | Recommended |
+| Notification permission | Needed for local reminders | Optional |
+
+The App's status page shows which capabilities are unavailable; grant the matching permissions as prompted. Shizuku being available does not mean the system has granted location or notification permission.
+
+### 6.5 Test the connection
+
+In the App, tap the button that tests the saved connection. A connected device means it works. Then send this in an authorized private chat:
+
+```text
+看看手机电量
+```
+
+If it fails, start with “11. Troubleshooting”. The three most common causes are a LAN-only server address, an expired Dashboard JWT, and Shizuku not running.
+
+## 7. Open the WebUI
+
+1. Sign in to the AstrBot Dashboard.
+2. Open the Plugins page.
+3. Find `astrbot_plugin_phone_agent`.
+4. Open “Phone Control” in the plugin's Pages.
+
+The dashboard provides:
+
+- Backend connection status and a connection test. In App mode it probes the phone's command service.
+- `control_backend`, `allowed_user_ids`, the App shared token, App direct addresses and the Relay settings.
+- “Scan to connect a phone”: generate a pairing code per device role, and view or revoke paired devices.
+- Phone overview, health summary, phone reminders (create and cancel), recent tasks and the action log.
+- On-demand app policies: restrict and restore individual apps, the temporary focus mode and its default app list.
+- Night guard switch and status, one-shot location, and the Baidu Map MCP check.
+- Proactive care status.
+
+The dashboard uses AstrBot Dashboard authentication. Token fields only show whether they are configured and are never echoed; saving with the field empty keeps the stored value.
+
+If the page reports that the plugin page bridge is unavailable, confirm that `pages/phone-control/index.html` exists in the plugin directory, then hard-refresh the browser (`Ctrl+F5`). If it still fails, restart AstrBot and confirm that the page source loads `/api/plugin/page/bridge-sdk.js`.
+
+## 8. Authorization
+
+`allowed_user_ids` is the chat user allowlist. When it is empty and `use_private_companion_auth` is off, every phone tool refuses to run. It does not allow everyone.
+
+If Private Companion is installed, you can reuse its authorization instead:
 
 ```json
 {
@@ -389,272 +323,454 @@ If you explicitly want to reuse Private Companion authorization:
 }
 ```
 
-This is an optional extension. The phone agent does not change Private Companion personality, memory, proactive messages, or prompts. See [`extensions/private_companion_auth.md`](extensions/private_companion_auth.md).
+This is an optional extension and is treated as denied when the extension is unavailable. The plugin does not change Private Companion's personality, memory or proactive messages. See the [Private Companion authorization extension](extensions/private_companion_auth.md).
 
-### 7.1 Installation acceptance checklist
+The dashboard is protected by administrator login. The chat allowlist is not dashboard access control.
 
-- [ ] `tailscale ping PHONE_TAILSCALE_IP` succeeds from the server.
-- [ ] Shizuku is running and Operit is authorized.
-- [ ] A normal Operit chat can use the configured model.
-- [ ] Operit can perform one harmless local tool call.
-- [ ] External HTTP is enabled on the configured port.
-- [ ] The server can read the Agent Card.
-- [ ] `/api/health` returns HTTP 200 with the Bearer Token.
-- [ ] AstrBot logs show the plugin and LLM tools loaded.
-- [ ] WebUI Test Operit succeeds.
-- [ ] `phone_observe` returns phone state.
+By default only `phone_action`, `phone_task_propose`, `phone_app_policy` and `phone_reminder` can run in group chats; use `group_allowed_tools` to change that. Health, location, notification, screenshot, audit and observation tools are private-chat only, so group members never see that data.
 
-Fix the first failing layer before debugging later layers. Reinstalling the AstrBot plugin cannot fix an unreachable `/api/health` endpoint.
+## 9. Control and approval
 
-## 8. Configure features
+Any action that changes the phone requires a person's approval by default.
 
-### App aliases
-
-Built-in aliases include Bilibili, Kuaishou, Youku, Douyin, Douyin Lite, and WeChat. Add your own mappings with `app_aliases_json`:
-
-```json
-{
-  "Douyin": "com.ss.android.ugc.aweme",
-  "Douyin Lite": "com.ss.android.ugc.aweme.lite"
-}
-```
-
-### On-demand app policies
-
-```json
-{
-  "sleep_guard_packages": "Bilibili,Kuaishou,Youku",
-  "sleep_guard_exempt_apps": "WeChat"
-}
-```
-
-These fields are only the default target and exception lists for `phone_sleep_mode`. The plugin does not inspect the foreground app on a schedule or poll in the background. It acts only when AstrBot's LLM calls `phone_app_policy` or `phone_sleep_mode`. Examples:
+1. **Server-side proposals**: the mutating actions in `phone_action` (open or close an app, tap, type, lock, wake, go home and so on) return `approval_required` and point to `phone_task_propose` instead of running. Direct execution is allowed only when `allow_legacy_direct_phone_action` is explicitly enabled (it only matters for the ADB diagnostics backend).
+2. **Scope approval**: a UI task is bound to a device, a single app, the exact text it may type, completion conditions and a step limit. Approval happens in the App's pending-decisions screen or the floating card on the phone. The model can only choose nodes that exist on the page; it cannot invent coordinates or widen the scope.
+3. **On-device confirmation**: dangerous actions such as screenshots, screen reading, taps, input and location show a confirmation dialog on the phone, and each can be released individually under “Privacy and automation”. By default only screenshots skip confirmation. Continuous UI tasks additionally require the **Read UI nodes** and **Operate UI** no-confirmation switches to be turned on explicitly on the Bot phone.
 
 ```text
-Do not let me watch videos for two hours
-Unlock the video restriction
-Disable Douyin Lite for 30 minutes
-Restore Douyin Lite
+You: pause Douyin for me
+Her: A task awaiting approval has been started on the phone: suspend com.ss.android.ugc.aweme.lite. Reply “批准” (approve) to run it; valid for 180 seconds.
+You: 批准
+Her: Done (1 step verified).
 ```
 
-`phone_location` is also on demand. Call it only when the user explicitly asks for location or the current task requires it; high-accuracy fixes and address lookup require an extra confirmation.
+A proposal is valid for `task_approval_ttl_seconds` (default 180 seconds), and nothing changes on the phone before approval. A task stops with a reason when it is halted, times out, its observation expires, or you are using the phone (`user_active`). Cancelling prevents further steps, but an action that was already sent may still complete. If the result is unknown, check the phone first; the plugin does not automatically replay it.
 
-### Tasks, reminders, and audit
+## 10. UI tasks (optional)
+
+A UI task lets the Bot phone perform several steps inside one app: read the screen, choose one action, execute it, then read the screen again to verify. It is off by default and runs only on the Bot phone.
+
+All of the following are required:
+
+- `enable_ui_tasks`, `enable_task_execute` and `enable_observe_tool` are on.
+- The apps the task may operate are listed in `ui_task_allowed_packages`. The default is `tv.danmaku.bili,com.android.chrome,com.android.settings,com.tencent.mobileqq`.
+- Shizuku is running on the Bot phone and authorized. To type text, manually enable **Phone Control input** in the system input-method settings (it does not have to become the default keyboard).
+- The phone is unlocked with the screen on, and the target app is installed. Handle first-time logins, verification codes and permission dialogs by hand first.
+
+| Setting | Purpose and default |
+| --- | --- |
+| `enable_ui_tasks` | Master switch for UI tasks, default `false` |
+| `enable_task_execute` | Execute approved tasks, default `false` |
+| `enable_observe_tool` | `phone_observe` and screen reading, default `false` |
+| `ui_task_allowed_packages` | Apps a UI task may operate; default listed above |
+| `ui_task_max_steps` | Maximum actions per task, including opening the app; default 8, range 1–12 |
+| `ui_task_provider_id` | Model provider used for UI decisions, empty by default (uses the task planning model or the current session model) |
+| `task_execute_allowed_actions` | Write actions the fixed-step executor may run, default `suspend_app,unsuspend_app`; fixed tasks started from chat run on the main phone, so the actions actually available there are the suspend/restore actions the main phone allows. To open apps, tap or type on the Bot phone, start a UI task |
+| `task_step_timeout_seconds` | Per-step timeout, default 20 seconds; a timed-out step is marked unknown and is not re-sent |
+| `task_run_timeout_seconds` | Total budget for one task run, default 90 seconds |
+| `task_require_user_idle` | Refuse to run while the phone is in use, default `true` |
+| `task_approval_ttl_seconds` | How long a proposal waits for approval, default 180 seconds |
+| `enable_ui_vision` | Allow a task to request screenshot and on-device OCR assistance, default `false` |
+
+To start one, describe the goal in chat. The model calls `phone_ui_task` to create a proposal:
 
 ```text
-Observe the phone
-Open WeChat
-Remind me to drink water in 30 minutes
-Show the status of the last task
-Cancel the current phone task
+在 Bot 手机的 B 站搜索 Kotlin 入门，把前三个标题发给我
 ```
 
-Background Operit tasks return a task ID and can be queried, cancelled, or retried. Reminders are stored in the file configured by `reminders_path`. `phone_audit` records metadata only, not tokens or message bodies.
+(Search Bilibili on the Bot phone for Kotlin tutorials and send me the first three titles.)
 
-### High-risk actions
+When the proposal arrives, check the device, app, allowed text, completion conditions and step limit in the App, then approve. Results contain only the fields you selected (title is required; author, duration and URL may be empty), 1–10 items, all taken from page content that was re-read and verified.
 
-Messages, comments, likes, shares, deletes, uninstallations, payments, typing, and button clicks require explicit confirmation. Opening apps, navigation, screen lock, and read-only status checks can run directly.
+Limits:
 
-### Private Companion bridge
+- UI tasks are not guaranteed to work in every app. Games, custom-drawn controls and changing page layouts can stop a task.
+- Sensitive steps such as sending, publishing, commenting, logging in, paying, deleting and granting permissions are handed back to you.
+- The model receives the visible node text of the current page. Screenshot and OCR assistance requires `enable_ui_vision` and explicit consent within the task.
+- Saved tasks, resumed runs and Bot schedules are optional. Saved tasks and resumed runs need fresh approval each time, and Bot schedules require `enable_task_routines`.
 
-`companion-context` is an optional, separately installed plugin and defaults to `enabled=false`. To include current-app activity, enable `enable_observe_tool=true` in the phone plugin and `include_screen=true` in the bridge. App mode reads a fresh heartbeat from the current device binding; Operit mode requests a coarse observation.
-
-Relay supports device isolation. Set `RELAY_REQUIRE_DEVICE_ID=1` and send `X-Relay-Device-ID` from the phone workflow for polling, lease renewal, and result submission. The default is disabled for compatibility. Rate limits default to 120 requests per minute and 30 task creations per minute, configurable with `RELAY_RATE_LIMIT` and `RELAY_TASK_RATE_LIMIT`.
-
-## 9. Health data (optional)
-
-The phone plugin does not read health app credentials directly. Enable `enable_health_tools` and choose a source.
-
-**Health Connect (plugin 0.9.3 + App 0.3.28):** select one source app package that writes records to Health Connect, grant the desired categories in App **我的 → Health Connect**, and turn on **同步健康摘要到服务器**. The upload switch defaults to off and is separate from system read permissions. Partial grants are supported. Only `com.mi.health` has been verified on a real device so far. Xiaomi Fitness is hidden by default in the mainland China build; users can explore enabling it themselves.
-
-The App reads only the selected app's records from the last seven local dates: steps, sleep, heart rate, oxygen saturation and active calories. It uploads daily summaries, not individual measurements; missing metrics stay absent. Actual data depends on the selected app's writes. It never writes to or deletes Health Connect records. Summaries may be used by enabled health queries and care features, including the user's configured model service.
-
-`health_data_source=auto` prefers a fresh summary from the current registered phone and otherwise falls back to SQLite. `health_connect` uses only the phone snapshot; `health_db` always uses SQLite. These sources are never combined. The App attempts synchronization about every 15 minutes while its connection service runs; background health-read permission is not requested, so a denied background read requires a manual foreground retry. Disabling sync stops reads and requests server snapshot deletion, with persistent retry when offline. System permission changes are reported on the next read; an offline phone cannot immediately clear the server copy. See [Health Connect details](docs/HEALTH_CONNECT.md).
-
-**Existing xiaomi-sync / SQLite:** deploy the server-side `xiaomi-sync` (`xiaomi-health-sync`) separately:
-
-1. Install the project and its dependencies on the server.
-2. Use its QR login flow for the Xiaomi account.
-3. Install the timer templates in [`deploy/xiaomi-sync`](deploy/xiaomi-sync), then set `health_db_path` to `/srv/xiaomi-health-sync/data/health.db` (a directory containing `health.db` is also accepted).
-4. Run synchronization periodically with a systemd timer or another scheduler.
-
-For this source the plugin reads the `xiaomi-sync` SQLite database without modifying it. Xiaomi tokens stay in that tool. Health responses identify the selected `source` (`health_connect` or `health_db`) and report availability, synchronization status and freshness. A failed SQLite sync or a Health Connect snapshot older than three hours is not fresh. Check each record's date even when its upload is recent. Example queries:
-
-```text
-How many steps did I take today?
-How did I sleep last night?
-Are my recent heart rate and SpO2 normal?
-```
-
-## 10. Available tools
-
-- `operit_task`: delegate a natural-language UI task to Operit.
-- `operit_task_status`, `operit_task_cancel`, `operit_task_retry`: manage background tasks.
-- `phone_action`: execute allowlisted phone actions.
-- `phone_observe`: inspect phone state.
-- `phone_location`: read one phone location fix on demand.
-- `phone_app_policy`: let the LLM disable or restore a selected app, optionally with automatic restore.
-- `phone_sleep_mode`: start a temporary video restriction.
-- `phone_usage`: query app usage time.
-- `phone_reminder`: create, list, and cancel reminders.
-- `phone_audit`: read metadata-only audit records.
-- `phone_health`: query synchronized Xiaomi health data.
+See [UI tasks and two devices](docs/UI_TASKS.md) for configuration, completion rules and troubleshooting.
 
 ## 11. Troubleshooting
 
-### `401 Unauthorized`
+### 401 or 403
 
-The Operit Token is invalid or was reset. Copy the current Token from Operit External HTTP settings, update the plugin configuration, and restart AstrBot.
+First tell apart the four credentials; they are not interchangeable: the phone shared token (`app_shared_token`), the Relay token (`relay_token`), the Dashboard token (the JWT from signing in to the dashboard) and the OpenAPI key used by the chat platform. Then confirm that `allowed_user_ids` contains your user.
 
-### `Connection reset by peer` or HTTP timeout
+### Cannot connect after changing the server address
 
-Verify Tailscale reachability, then disable and re-enable Operit's External HTTP service. If needed, force-stop and reopen Operit and remove battery restrictions.
+App 0.6.0 binds credentials to the server origin. When the address changes and the token field is left empty, the App clears the old credentials. Pair again or re-enter the token. This is deliberate, to prevent token leaks.
+
+### The main phone cannot take screenshots, tap or read the screen
+
+This is expected. The main phone only does sensing, reminders and the night guard; send control requests to the Bot phone. The plugin returns `personal_action_not_allowed` in this case.
+
+### Phone is offline
+
+A successful App status sync does not mean the server can reach the phone in the other direction. Check that the App's command service is running, the LAN or Tailscale route, and the phone's background policy, then use the connection test in the dashboard. The status shown there is a snapshot stored by the plugin; it does not probe the phone.
+
+### Shizuku is unavailable after a reboot
+
+Start Shizuku again following the instructions in its app, and confirm that the matching App is still authorized.
+
+### QR pairing fails
+
+Confirm that the pairing code is still within its 120 seconds and unused, that the phone can reach `pairing_public_url`, and that the port is free. Public addresses must use HTTPS.
+
+### A task waits for approval, or reports `user_active`
+
+Approve it in the App's pending-decisions screen or the floating card. If you see `user_active`, unlock the phone and stop using it, then start the task again.
+
+### A UI task fails or asks for help
+
+Check Shizuku, the input method and the **Read UI nodes** and **Operate UI** no-confirmation switches on the Bot phone, and confirm that the target app is in `ui_task_allowed_packages`. Look at the actual state of the phone before starting the task again; the plugin does not automatically replay an action whose result is unknown.
+
+### A reminder did not arrive on time
+
+Reminders are timed and delivered by the server. They are not a system alarm, and an offline phone, background restrictions or missing notification permission can delay them. Check the phone's notification permission, whether the App is syncing, and whether the chat platform is working normally. A reminder that falls due while the phone is offline may be shown later.
+
+### Health data is stale, unconfigured or has no sync records
+
+Check `health_data_source` and the returned `source` first. For Health Connect, check the App's health permission, the sync switch and the last upload. For SQLite, check that `health_db_path` is readable and that the sync job is running. Data older than 180 minutes is marked stale.
 
 ### Logs mention an old ADB port
 
-Ensure `control_backend` is `operit`, clear `adb_serial`, and start a new chat. Older conversation context may still contain a previous ADB address.
+Confirm that `control_backend` is `app`, clear `adb_serial`, then start a new conversation. The old conversation's context may still remember the previous ADB address.
 
-### Shizuku is unavailable after reboot
+## 12. Reminders, notifications and location
 
-Start Shizuku again using its on-screen instructions and verify that Operit's permissions are still granted.
+### Reminders
 
-### Operit connects but does not act
-
-This usually means Operit has no model configured, the model is unavailable, or tool calling is not working. Verify:
-
-1. Operit has a valid API endpoint, API Key, and model name.
-2. The model replies in a normal Operit chat.
-3. The model supports and is allowed to call tools.
-4. Shizuku is running and Operit has permission.
-5. The External HTTP service is running and the Token is correct.
-
-Then test with:
+With `enable_reminder_tools` on, `phone_reminder` adds, lists and cancels reminders:
 
 ```text
-Observe the phone only; do not click or type
+30 分钟后提醒我喝水
+看看还没到期的提醒
+取消刚才那条提醒
 ```
 
-## Security
+(Remind me to drink water in 30 minutes / Show reminders that are not due yet / Cancel the reminder I just created.)
 
-- Expose Operit HTTP only through Tailscale or a trusted private network.
-- Never commit Operit Tokens, Xiaomi Tokens, SSH passwords, or server configuration.
-- Restrict access with `allowed_user_ids`.
-- This plugin does not accept arbitrary shell commands.
-- Location is never collected in the background; it is read only for an explicit request or a task that needs it.
-- Android may show “Managed by Shell” for `pm suspend`; this is an OS-owned label and cannot be changed by the plugin.
+Reminders are timed by the server and delivered back to the conversation that created them. The delay is 1–10080 minutes. Reminders and receipts are stored in `reminders_path`. After a server restart, reminders that fell due within the previous 24 hours are delivered; older ones are only recorded as expired.
+
+The App can also create local reminders directly, which the App shows as a local notification when they fall due. App-created reminders are not sent to QQ.
+
+A reminder is not an exact alarm. Delivery time depends on the server running and on the chat platform.
+
+### Notifications
+
+On the Personal build, grant notification access and turn on `enable_notification_tool` in the plugin. Then `phone_notifications` can read the notifications the phone received:
+
+```text
+有人找我吗
+```
+
+(Did anyone message me?)
+
+Notifications are stored in `notification_path` and include their text, so protect that file. The Bot build has no notification access.
+
+### Location
+
+With `enable_location_tool` on, `phone_location` reads one location fix on demand. It does not track in the background and does not store coordinates. High-accuracy fixes and address lookup need extra confirmation, and the phone shows its own confirmation dialog.
+
+The App returns WGS84 coordinates and reports the fix time, accuracy and whether the location is mocked. The plugin does not guess or convert coordinates by geography. Address lookup (`include_address`) returns `not_supported` in the current App location implementation.
+
+The Baidu Map MCP requires BD09LL coordinates, as documented by Baidu Maps. The “Baidu Map MCP” check in the dashboard only inspects registered MCP tools; it never collects or sends phone coordinates. See the [Baidu Map MCP notes](docs/BAIDU_MAP_MCP.md).
+
+## 13. App policies and the night guard
+
+### On-demand app policies
+
+With `enable_policy_tools` on:
+
+- `phone_app_policy` suspends or restores a single app, optionally restoring it after a number of minutes. Suspending creates a proposal that has to be approved; restoring runs directly.
+- `phone_sleep_mode` temporarily restricts a set of video apps. It takes `packages` and `exempt`, lasts 5–1440 minutes and defaults to 480 minutes.
+
+```text
+别让我刷视频两小时
+解除视频限制
+禁用抖音极速版 30 分钟
+恢复抖音极速版
+```
+
+(Do not let me watch videos for two hours / Lift the video restriction / Disable Douyin Lite for 30 minutes / Restore Douyin Lite.)
+
+`sleep_guard_packages` and `sleep_guard_exempt_apps` are the default target and exemption lists for `phone_sleep_mode`; both are empty by default. System Settings, SystemUI and the Phone Control packages are protected and cannot be suspended. Policy state is stored in `policy_state_path`. When a restriction expires the plugin attempts an automatic restore; this can fail while the phone is offline, and the plugin does not keep retrying.
+
+These policies only run when you ask for them. They are not continuous monitoring.
+
+### Night guard (optional)
+
+The night guard watches the foreground app on the main phone during a configured time window. If a target video app is detected late at night, it first sends one warning in a private chat. After a grace period, if the app is still being watched, it suspends the app and restores it after a configured delay.
+
+| Setting | Purpose and default |
+| --- | --- |
+| `enable_night_guard` | Turn on the night guard, default `false` |
+| `night_guard_dry_run` | Dry-run mode: observe, record and warn without suspending, default `true` |
+| `night_guard_start` / `night_guard_end` | Time window, default `00:30` to `08:00`; a start later than the end crosses midnight |
+| `night_guard_check_interval_seconds` | Check interval, default 300 seconds, range 60–3600 |
+| `night_guard_status_max_age_seconds` | Heartbeats older than this are stale, default 90 seconds, range 30–600 |
+| `night_guard_grace_minutes` | Minutes between the warning and the re-check that decides suspension, default 10, range 1–120 |
+| `night_guard_suspend_minutes` | Automatic restore delay after a suspension, default 30 minutes, range 5–480; 0 restores when the window ends |
+| `night_guard_consecutive_hits` | Consecutive detections required before a warning, default 2, range 1–10 |
+| `night_guard_max_enforcements_per_night` | Maximum suspensions per user per night, default 2, range 1–10 |
+| `night_guard_warning_cooldown_minutes` | Quiet time after you release an app, default 60 minutes, range 5–1440 |
+| `night_guard_packages` | Video apps to watch; when empty the built-in list is used |
+| `night_guard_exempt_packages` | Apps the night guard never touches, empty by default |
+| `night_guard_private_only` | Send reminders to private chats only, default `true` |
+| `night_guard_warning_llm` | Let the chat model rewrite the warning wording, default `true` |
+| `night_guard_warning_llm_timeout_seconds` | Fall back to the fixed template after this many seconds, default 10, range 3–30 |
+
+The night guard also requires `enable_policy_tools`. Keep `night_guard_dry_run=true` for a night or two and check the log until you are sure the warnings work, then turn dry-run off.
+
+Two protections were added in 0.12: a warning that was not delivered never starts the grace countdown, and a real suspension requires a fresh heartbeat newer than the grace deadline; a cached heartbeat does not count. The night guard depends on Shizuku on the main phone. A Shizuku restart, an offline phone or vendor restrictions can all affect it.
+
+## 14. Health data (optional)
+
+Health queries are separate from phone control. With `enable_health_tools` on, `phone_health` selects one source according to `health_data_source`. A single query never adds two sources together.
+
+Values for `health_data_source`:
+
+- `auto` (default): use the phone's health snapshot when it is fresh, otherwise fall back to SQLite.
+- `health_connect`: use the phone snapshot only.
+- `health_db`: use SQLite only.
+
+### Health Connect (recommended, Personal build only)
+
+1. In Health Connect, select the health app that actually writes the records and confirm its package name. The mainland China build of Xiaomi Fitness hides the Health Connect entry by default, so you have to solve the write step yourself.
+2. In the Personal App, open “我的 → Health Connect”, enter that app's package name, grant read permission and turn on sync.
+3. The App uploads daily steps, sleep, heart rate, oxygen saturation and calories about every 15 minutes. Missing data is not filled with zeros.
+
+Only `com.mi.health` has been verified on a real device so far. Summaries may be handed to the model service you configured.
+
+### xiaomi-sync / SQLite (fallback)
+
+When Health Connect is not available, deploy [xiaomi-health-sync](https://github.com/ridd1ot/xiaomi-health-sync) on the server:
+
+1. Install it and complete the Xiaomi account login as described upstream. Run a manual sync once and confirm that `data/health.db` was created.
+2. Use the script and timer templates in [`deploy/xiaomi-sync`](deploy/xiaomi-sync) to sync every 30 minutes.
+3. Enter the path to `health.db` in `health_db_path` (a directory containing the file also works).
+
+The plugin only reads that database and never uploads Xiaomi tokens to the chat platform. See [`deploy/xiaomi-sync/README.md`](deploy/xiaomi-sync/README.md) for the steps.
+
+### Checking whether data is fresh
+
+- A snapshot older than 180 minutes, or a SQLite source whose last sync failed or that has no sync record, is marked stale.
+- `available=true` only means there is data to query. It does not mean the data is fresh.
+- When a day has no data, the most recent available day may be returned instead. Check the returned date when asking about “today”.
+
+```text
+今天走了多少步
+昨晚睡了多久
+最近心率和血氧怎么样
+```
+
+(How many steps did I walk today / How long did I sleep last night / How are my recent heart rate and oxygen saturation?)
+
+See [Health Connect setup and data use](docs/HEALTH_CONNECT.md).
+
+## 15. Private Companion extension
+
+`companion-context` is a separate optional plugin and is off by default. Install it separately:
+
+```bash
+cd "$HOME/data/plugins"
+cp -R astrbot_plugin_phone_agent/companion-context astrbot_plugin_phone_companion_context
+```
+
+Replace the path if your data directory is not `$HOME/data`. After installing, turn on `relationship_mode_enabled` in its own configuration, fill in its own `allowed_user_ids`, and satisfy its private-chat check. On the main plugin side, `enable_autonomy_scheduler` (default `true`) lets it evaluate periodically whether to send proactive care, and `autonomy_check_interval_seconds` (default 300 seconds) sets the interval. Evaluation only happens when a fresh phone heartbeat and a recorded private session exist.
+
+The phone status summary comes from fresh heartbeats of the main phone. It contains only the foreground package name, a coarse activity category and battery level, with no screen text, contacts or message content. The health summary follows the main plugin's `health_data_source`. Since 0.12, the main plugin's switches and current allowlist are re-checked before every evaluation, and the bridge is no longer called once the main plugin is turned off.
+
+Proactive care itself is off by default and is controlled by the bridge plugin's own configuration. The bridge does not execute phone actions and does not grant phone permissions. See the [7.x adaptation and autonomous decisions](docs/PRIVATE_COMPANION_719_ADAPTATION.md).
+
+## 16. ADB diagnostics backend
+
+`control_backend=adb` is for diagnostics only and is not the normal way to use the plugin. It requires a working `adb` on the server and the settings `adb_path` (default `adb`), `adb_serial` (empty by default) and `command_timeout_seconds` (default 20 seconds). `adb_full_port_scan` (default `true`) controls whether all TCP ports are scanned when optional ADB diagnostics are recovered.
+
+UI tasks, `phone_observe`, `phone_usage`, `phone_location` and `phone_screenshot` all require `control_backend=app` and are unavailable on the ADB backend. Keep `app` for daily use.
+
+## 17. Relay fallback deployment
+
+The Relay is a task queue that you host yourself. Its source is [`deploy/relay/relay_server.py`](deploy/relay/relay_server.py) and it depends only on the Python standard library. When the server cannot reach a phone directly, the plugin puts commands into the queue and the phone polls, claims them and reports results. The Relay does not execute phone actions.
+
+| Endpoint | Purpose |
+| --- | --- |
+| `GET /health` | Health check; returns `service=phone-agent-relay` and related fields |
+| `POST /task` | The plugin enqueues a task; `idempotency_key` deduplicates submissions |
+| `GET /poll` | A phone claims a task; the Bot build uses `targeted_only=true` to claim only tasks addressed to it |
+| `POST /renew` | Extends the lease |
+| `POST /result` | The phone reports a result; repeated submissions from the same device succeed idempotently |
+
+### Step 1: create the service directory and environment file
+
+```bash
+mkdir -p "$HOME/phone-agent-relay" "$HOME/data" "$HOME/.config/phone-agent-relay"
+cp deploy/relay/relay_server.py "$HOME/phone-agent-relay/"
+chmod 700 "$HOME/.config/phone-agent-relay"
+```
+
+Save the settings below as `~/.config/phone-agent-relay/relay.env`, replacing the placeholder token:
+
+```dotenv
+RELAY_TOKEN=REPLACE_WITH_A_RANDOM_LONG_TOKEN
+RELAY_HOST=127.0.0.1
+RELAY_PORT=8791
+RELAY_REQUIRE_DEVICE_ID=0
+RELAY_RATE_LIMIT=120
+RELAY_TASK_RATE_LIMIT=30
+```
+
+You can generate the token with `openssl rand -hex 32`. Then run:
+
+```bash
+chmod 600 "$HOME/.config/phone-agent-relay/relay.env"
+mkdir -p "$HOME/.config/systemd/user"
+```
+
+### Step 2: systemd user service
+
+Save this as `~/.config/systemd/user/phone-agent-relay.service`:
+
+```ini
+[Unit]
+Description=Phone Agent relay queue
+After=network.target
+
+[Service]
+Type=simple
+EnvironmentFile=%h/.config/phone-agent-relay/relay.env
+Environment=RELAY_STATE=%h/data/phone_agent_relay_state.json
+ExecStart=/usr/bin/python3 %h/phone-agent-relay/relay_server.py
+Restart=on-failure
+RestartSec=5
+UMask=0077
+NoNewPrivileges=true
+
+[Install]
+WantedBy=default.target
+```
+
+Start it:
+
+```bash
+systemctl --user daemon-reload
+systemctl --user enable --now phone-agent-relay.service
+systemctl --user --no-pager status phone-agent-relay.service
+journalctl --user -u phone-agent-relay.service -n 60 --no-pager
+```
+
+The repository also ships a system-level template, [`phone-agent-relay.service`](deploy/relay/phone-agent-relay.service). If you use it, change `ExecStart`, `RELAY_STATE`, `ReadWritePaths` and the token to match your deployment, and do not treat the system template's `multi-user.target` as the target of a user service.
+
+To keep it running after you disconnect over SSH, an administrator can enable linger for that user. Keep `systemctl --user` and system-level `sudo systemctl` apart.
+
+### Step 3: HTTPS reverse proxy
+
+The Relay listens on `127.0.0.1:8791` by default. Expose it over HTTPS through Nginx or Caddy, and never publish the unencrypted port to the Internet. Caddy example:
+
+```caddy
+relay.example {
+    reverse_proxy 127.0.0.1:8791
+}
+```
+
+Replace this with your own domain and configure DNS, the certificate and the firewall. The proxy must pass `Authorization` and `X-Relay-Device-ID` through and must not cache responses. When it is mounted under a subpath such as `/phone-relay`, strip the prefix correctly.
+
+Verify:
+
+```bash
+read -rsp "Relay Token: " PHONE_RELAY_TOKEN; echo
+curl --max-time 10 -H "Authorization: Bearer $PHONE_RELAY_TOKEN" \
+  "https://relay.example/health"
+unset PHONE_RELAY_TOKEN
+```
+
+Expect `success=true` and `service=phone-agent-relay`. For 401 check the token; for 404 check the proxy path; for TLS failures check the domain and certificate.
+
+### Step 4: the phone side
+
+Enter the same Relay address and token in the App's settings. The App polls the queue, claims the commands addressed to it, runs them through its local command executor and reports the results. Polling is affected by the Android version and battery policy and is not guaranteed to be prompt.
+
+### Step 5: plugin configuration
+
+```json
+{
+  "relay_base_url": "https://relay.example",
+  "relay_token": "the same token used by the Relay and the phone"
+}
+```
+
+Direct addresses remain the first choice. The plugin tries direct delivery first and only queues a command in the Relay when transport fails; a result the phone explicitly rejected is not enqueued again.
+
+### Leases, isolation, capacity and timing
+
+| Item | Current default or behaviour |
+| --- | --- |
+| Claim lease | 5 minutes, extended with `POST /renew`; a task that is not finished in time becomes claimable again |
+| State storage | The JSON file named by `RELAY_STATE`, holding the queue and reported results |
+| Pending capacity | At most 64 tasks |
+| Task and result retention | 24 hours |
+| HTTP request body | At most 4 MiB; larger bodies get 413 |
+| Normal request rate limit | `RELAY_RATE_LIMIT=120` per 60 seconds |
+| Task creation rate limit | `RELAY_TASK_RATE_LIMIT=30` per 60 seconds |
+| Stale commands | A pending command older than 1800 seconds (`RELAY_STALE_SECONDS`) is no longer delivered |
+| Persistence | Enqueue, claim and completion are written to disk before memory is updated; a write failure returns 503 and leaves no phantom task |
+
+With `RELAY_REQUIRE_DEVICE_ID=1`, the phone must send the same `X-Relay-Device-ID` on `/poll`, `/renew` and `/result`. This checks **ownership after a task is claimed**, so another device cannot renew or report it.
+
+App commands carry `created_at` and `deadline`, and the phone refuses a command after its deadline. If the phone polls a long time later, the command may already have expired. A wait timing out does not mean the phone did not run it. Check the actual result before retrying.
+
+## 18. Available tools
+
+| Tool | Purpose | Switch |
+| --- | --- | --- |
+| `phone_action` | Run one allowlisted fixed phone action. On the main phone only sensing and suspend/restore actions are allowed; mutating actions point to a proposal instead | None (always on) |
+| `phone_task_propose` | Plan a multi-step fixed task and create a proposal awaiting approval | `enable_task_execute` |
+| `phone_ui_task` | Create a UI task proposal for the Bot phone | `enable_ui_tasks`, `enable_task_execute`, `enable_observe_tool` |
+| `phone_task_status` | Read a task's progress and verified results | None (always on) |
+| `phone_saved_task` | List saved tasks, or propose one with parameters | None (always on) |
+| `phone_observe` | Read foreground app, battery and other status | `enable_observe_tool` |
+| `phone_usage` | Read app usage time | `enable_usage_tool` |
+| `phone_reminder` | Add, list and cancel reminders | `enable_reminder_tools` |
+| `phone_notifications` | Read notifications forwarded by the phone | `enable_notification_tool` |
+| `phone_screenshot` | Capture the screen and send it to the conversation (Bot phone) | `enable_screenshot_tool` |
+| `phone_location` | Read one location fix on demand | `enable_location_tool` |
+| `phone_app_policy` | Suspend or restore a single app | `enable_policy_tools` |
+| `phone_sleep_mode` | Temporarily restrict video apps | `enable_policy_tools` |
+| `phone_health` | Query health data | `enable_health_tools` |
+| `phone_audit` | Read action metadata without tokens or message bodies | `enable_audit_tool` |
+
+Fixed tasks started from chat through `phone_task_propose` and `phone_saved_task` target the main phone, and every step is checked at approval time: only actions the main phone allows can run, and the available write actions are also limited by `task_execute_allowed_actions`. To have the Bot phone open an app or operate the screen, use `phone_ui_task`.
+
+## 19. Security notes
+
+- Expose the phone App's command service only through Tailscale or a trusted private network. A Relay on the public Internet must use HTTPS.
+- Never commit the phone shared token, the Relay token, Xiaomi tokens, SSH passwords or server configuration.
+- Use `allowed_user_ids` to restrict who can control the phone.
+- This plugin does not accept arbitrary shell commands, and the App only executes a fixed command set.
+- The main phone does not perform remote control. Control actions run only on the Bot phone.
+- Location is not a background feature. It is read only for an explicit request or when a task needs it.
+- Android may show “Managed by Shell” for `pm suspend`. This is an OS label for the source of the suspension and cannot be changed by the plugin.
 
 ## Used projects
 
 - [AstrBot](https://github.com/AstrBotDevs/AstrBot)
-- [Operit](https://github.com/AAswordman/Operit)
 - [Shizuku](https://github.com/RikkaApps/Shizuku)
 - [Tailscale](https://github.com/tailscale/tailscale)
 - [xiaomi-health-sync](https://github.com/ridd1ot/xiaomi-health-sync)
 - [mi_fitness_data_bridge](https://github.com/shkyyy18/mi_fitness_data_bridge)
 - [mi_fitness](https://pypi.org/project/mi-fitness/)
 
-Keep deployment credentials and state files out of Git. `companion-context` is the optional bridge, not a copy of the Private Companion project.
+More documentation in this repository:
 
-
-## 12. Relay installation and complete Operit workflow
-
-The relay uses Python's standard library. It is a separate HTTP service, not an AstrBot plugin. Select one execution protocol for a queue: an App queue contains structured command envelopes, whereas an Operit queue contains natural-language tasks. Do not have both consumers claim from the same queue.
-
-A self-contained system service example (replace the randomly generated token in both the plugin and the phone workflow):
-
-```bash
-sudo install -d /opt/phone-agent-relay /var/lib/phone-agent-relay
-sudo install -m 755 deploy/relay/relay_server.py /opt/phone-agent-relay/relay_server.py
-sudo install -m 600 /dev/null /etc/phone-agent-relay.env
-```
-
-Edit `/etc/phone-agent-relay.env`:
-
-```ini
-RELAY_TOKEN=YOUR_RANDOM_RELAY_TOKEN
-RELAY_HOST=127.0.0.1
-RELAY_PORT=8791
-RELAY_STATE=/var/lib/phone-agent-relay/relay_state.json
-RELAY_REQUIRE_DEVICE_ID=1
-RELAY_RATE_LIMIT=120
-RELAY_TASK_RATE_LIMIT=30
-```
-
-Use the bundled `deploy/relay/phone-agent-relay.service` as a template, updating `ExecStart`, `RELAY_STATE`, `ReadWritePaths` and the token settings to match your installation. If using the environment file above, replace the template's `Environment=RELAY_TOKEN=...` with `EnvironmentFile=/etc/phone-agent-relay.env`; do not keep two conflicting token settings. Install it as `/etc/systemd/system/phone-agent-relay.service`, then:
-
-```bash
-sudo systemctl daemon-reload
-sudo systemctl enable --now phone-agent-relay.service
-sudo systemctl status phone-agent-relay.service --no-pager
-```
-
-This service uses system-level `systemctl`, distinct from an AstrBot user unit. Put the loopback HTTP listener behind Caddy/nginx HTTPS and configure `relay_base_url` and `relay_token` in AstrBot.
-
-App mode polls automatically after the relay fields are saved. Operit mode retains the scheduled workflow integration:
-
-1. Add a schedule trigger. If backed by Android WorkManager, periodic work normally has a minimum 15-minute interval.
-2. Use `http_request` to call `GET https://relay.example/poll` with `Authorization: Bearer YOUR_RELAY_TOKEN` and, in strict mode, `X-Relay-Device-ID: phone-1`.
-3. End if `task` is null. Otherwise pass `task.message` to the Operit AI execution node.
-4. Before the five-minute lease expires, renew using `POST /renew` with `{"task_id":"THE_ACTUAL_TASK_ID"}` and the same device ID. Repeat while long work continues.
-5. Submit the actual outcome to `POST /result`:
-
-```json
-{"task_id":"THE_ACTUAL_TASK_ID","success":true,"ai_response":"actual phone result","error":""}
-```
-
-Use `task.id` from polling, not the task text or a different command identifier. Report `success=false` and an error when execution fails. The plugin reads `GET /result/<id>`.
-
-`RELAY_REQUIRE_DEVICE_ID` actually defaults to 0 for old-workflow compatibility. Setting it to 1 enforces ownership after claiming, including renewals and result submission. It is not pre-routing to a specific phone; multiple unrelated devices should not share one queue. A lost lease allows another poll to claim the task. Defaults are 64 pending tasks, 24-hour task/result retention, a 64-KiB HTTP body cap, 120 requests/minute and 30 task creations/minute.
-
-A 15-minute poll interval is longer than the default plugin wait. Operit may therefore execute after the caller times out. App envelopes have deadlines and duplicate-ID protection, but a timeout still does not prove execution failed. Always inspect the actual result before retrying an action with side effects.
-
-Some Operit tool entry points perform a direct health check before calling the transport. A failure at that earlier check can return immediately without submitting to relay. The fallback transport remains implemented, but not every offline Operit tool call reaches it; the App's new multi-address execution path uses the documented fallback order.
-
-## 13. Private Companion bridge: separate installation and limits
-
-Authorization reuse and proactive context enrichment are separate features. `use_private_companion_auth` only reuses the authorized user list; the plugin works without Private Companion when `allowed_user_ids` is configured.
-
-To install the optional context bridge, copy the contents of `companion-context/` into a separate plugin directory named `astrbot_plugin_phone_companion_context`. The nested source directory is not automatically a second installed plugin. Its own configuration defaults `enabled=false`.
-
-Context injection currently requires `enabled=true`, `relationship_mode_enabled=true`, the bridge's explicit `allowed_user_ids`, and a Private Companion user recognized as owner/primary/self. The default `private_only=true` further restricts it to private conversations.
-
-| Setting | Default / purpose |
-| --- | --- |
-| `include_health` | true; read coarse health summaries from the phone plugin |
-| `include_screen` | false; additionally requires the main plugin observation flag |
-| `health_cache_seconds` | 900 seconds for a fixed SQLite source; Health Connect and auto modes recheck the current snapshot |
-| `screen_cache_seconds` | 90 seconds |
-| `timeout_seconds` | 20 seconds |
-| `relationship_mode_enabled` | false; enables relationship/context prompt enrichment |
-| `autonomous_decision_enabled` | false; enables bounded care decisions when the phone scheduler is configured |
-| `autonomous_decision_mode` | `preview` or `care_auto`; `low_risk_auto` is a compatibility alias |
-| `decision_cooldown_minutes` / `decision_daily_limit` | 180 / 3 configuration defaults |
-| `quiet_hours` | 00:30–08:00 |
-
-The remaining settings control tone, health care, daily rituals, playful wording, optional forms of address, fictional gestures, custom prompts and closing text. They remain available in the separate bridge schema. They are not mandatory for basic phone control.
-
-The activity collector uses the bound App's fresh heartbeat or a coarse Operit observation, depending on the selected backend. It does not forward raw screen text. Health context respects the main health switch and source selection; consumers must check the record date and synchronization status. Care decisions parse `no_action` / `send_message` and enforce quiet hours, cooldowns, evaluation/send quotas, deduplication and delivery checks. Private Companion 7.x is discovered through its extension facade; this separate care scheduler does not take over its native proactive messages or long-term memory. The bridge does not execute phone commands or grant phone permissions. See [7.x adaptation](docs/PRIVATE_COMPANION_719_ADAPTATION.md).
-
-## 14. Data and capability details
-
-SQLite health reads support 1–30 days of `daily_metrics`, plus available weight/BMI/body fat, blood pressure and sleep-segment tables. Health Connect summaries cover at most seven local dates and the five categories listed above. If a requested date is absent, results may contain a historical day instead. `available` means there are records; `fresh` separately requires a recent successful sync or snapshot within 180 minutes. Missing SQLite sync records or failed syncs are stale.
-
-App location reports native WGS84. Operit locations retain their reported coordinate type. The plugin does not guess or shift coordinates based on geography. Baidu's China reverse-geocoding MCP requires BD09LL; the currently connected tool set has no coordinate-conversion tool, so WGS84/GCJ02 fixes are not sent to Baidu. The WebUI map check reads registered tool metadata only and never requests or transmits phone coordinates. Address lookup remains unimplemented on the App location provider.
-
-`phone_app_policy(minutes=0)` keeps a restriction until explicit restoration. Timed restore is an attempt on expiry; an offline phone can miss it, and the code does not continuously retry at that point. Failed batch restrictions trigger rollback attempts, with results reported. Policy files survive restarts.
-
-`tasks_path` stores the most recent 100 Operit task metadata entries. By default, task metadata, reminders, policy state, audit records, and the App timeline live below `data/plugin_data/astrbot_plugin_phone_agent/`; relative custom paths are resolved below that directory, while absolute paths are honored. This keeps plugin data in AstrBot's managed data area for migration and backup. Cancellation stops local waiting, not necessarily a phone request already sent. Retry starts the full task under a new ID and may repeat side effects; it does not resume at an interrupted UI step. Completed App reminder request receipts remain for 30 days, while only 100 timeline entries are kept.
-
-The audit log avoids message bodies and tokens, but reminder, timeline and background task state can contain user text. Preserve these private files during upgrades and exclude them from public source archives.
-
-## 15. Additional troubleshooting
-
-- **App state works but phone commands fail:** the App-to-server route and server-to-phone route differ. Check LAN/Tailscale routing, `app_direct_urls`, `:8260`, the shared token and Shizuku separately.
-- **App reports an unsupported UI action:** check the action name and installed versions; `ui_snapshot` and `ui_action` require App 0.4.0+. Use `phone_ui_task` for the approved UI loop, not a free-text command body. Do not route around a rejection through an arbitrary shell tool.
-- **Reminder is late:** check which source created it (App or chat), notification permissions, phone background limits and relay/sync cadence.
-- **Health is unavailable or stale:** check the selected `source` first. For Health Connect, inspect Xiaomi Fitness writes, App permissions, the sync switch and the last upload result. For SQLite, verify the external synchronizer and database path. Check record dates in either case; `auto` falling back to SQLite does not confirm a successful phone upload.
-- **Private Companion has no context:** check separate bridge installation, both enable switches, its allowlist, user role/private scope, and the Private Companion API version.
+- [Private Companion authorization extension](extensions/private_companion_auth.md)
+- [Proactive context plugin source and configuration](companion-context)
+- [xiaomi-sync wrapper script and service templates](deploy/xiaomi-sync)
+- [Relay service and templates](deploy/relay)
+- [App API v2](docs/APP_API_V2.md)
+- [UI tasks and two devices](docs/UI_TASKS.md)
+- [Changelog](CHANGELOG.md)
 
 ## License
 
-Original code in this repository is licensed under the [MIT License](LICENSE). Optional integrations and third-party dependencies retain their own licenses; this grant does not relicense upstream Private Companion code or server-local modifications.
+Original code in this repository is licensed under the [MIT License](LICENSE). Third-party dependencies and optional integrations keep their own licenses; this grant does not relicense upstream Private Companion code or server-local modifications.

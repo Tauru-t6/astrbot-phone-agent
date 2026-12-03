@@ -15,6 +15,14 @@ relay = importlib.util.module_from_spec(SPEC)
 assert SPEC.loader is not None
 SPEC.loader.exec_module(relay)
 
+_COMMAND_SERIAL = iter(range(1, 10000))
+
+
+def command(name="ping"):
+    """A structured command: the only free-form-less body a phone executes."""
+    return json.dumps({"type": "command", "schema_version": 1,
+                       "command_id": "c-%d" % next(_COMMAND_SERIAL), "action": name})
+
 
 class RelayQueueTests(unittest.TestCase):
     def setUp(self):
@@ -27,7 +35,7 @@ class RelayQueueTests(unittest.TestCase):
         self.state_file.with_suffix(".tmp").unlink(missing_ok=True)
 
     def test_claim_is_owned_and_can_be_renewed(self):
-        task = relay.push_task({"message": "open settings"})
+        task = relay.push_task({"message": command("open_app")})
         claimed = relay.poll_task("phone-a")
         self.assertEqual(claimed["id"], task["id"])
         self.assertFalse(relay.renew_task(task["id"], "phone-b"))
@@ -45,7 +53,7 @@ class RelayQueueTests(unittest.TestCase):
         self.assertEqual(reclaimed["device_id"], "phone-b")
 
     def test_result_is_persisted(self):
-        task = relay.push_task({"message": "hello"})
+        task = relay.push_task({"message": command()})
         relay.poll_task("phone-a")
         relay.submit_result(task["id"], False, "failed", "offline", "phone-a")
         result = relay.get_result(task["id"])
@@ -68,7 +76,7 @@ class RelayQueueTests(unittest.TestCase):
         """B08: a large result envelope (e.g. screen_text output) must not be cropped."""
         large_output = json.dumps({"nodes": [{"text": "屏幕文字内容" * 50} for _ in range(100)]},
                                   ensure_ascii=False)
-        task = relay.push_task({"message": "screen_text"})
+        task = relay.push_task({"message": command("screen_text")})
         relay.poll_task("phone-a")
         relay.submit_result(task["id"], True, large_output, "", "phone-a")
         result = relay.get_result(task["id"])
@@ -85,17 +93,19 @@ class RelayQueueTests(unittest.TestCase):
         persist.assert_not_called()
 
     def test_targeted_poll_skips_legacy_and_other_device_without_claiming_them(self):
+        # Free text from before devices were targeted belongs to a retired
+        # workflow: it stays queryable but no phone claims it (R12).
         legacy = relay.push_task({"message": "legacy personal task"})
-        personal = relay.push_task({"message": "personal task", "target_device_id": "personal-1"})
-        bot = relay.push_task({"message": "bot task", "target_device_id": "bot-1"})
+        personal = relay.push_task({"message": command("status"), "target_device_id": "personal-1"})
+        bot = relay.push_task({"message": command("screenshot"), "target_device_id": "bot-1"})
         claimed = relay.poll_task("bot-1", targeted_only=True)
         self.assertEqual(claimed["id"], bot["id"])
         self.assertEqual(claimed["device_id"], "bot-1")
         self.assertEqual(relay.get_result(legacy["id"])["status"], "pending")
         self.assertEqual(relay.get_result(personal["id"])["status"], "pending")
         self.assertIsNone(relay.poll_task("bot-1", targeted_only=True))
-        self.assertEqual(relay.poll_task("personal-1")["id"], legacy["id"])
         self.assertEqual(relay.poll_task("personal-1")["id"], personal["id"])
+        self.assertIsNone(relay.poll_task("personal-1"))
 
     def test_targeted_poll_requires_identity_even_when_legacy_mode_is_enabled(self):
         task = relay.push_task({"message": "legacy"})
@@ -116,7 +126,7 @@ class RelayQueueTests(unittest.TestCase):
         self.assertEqual(relay.poll_task("bot-1", targeted_only=True)["id"], task["id"])
 
     def test_result_requires_a_live_claim(self):
-        task = relay.push_task({"message": "hello"})
+        task = relay.push_task({"message": command()})
         self.assertFalse(relay.submit_result(task["id"], True, "done", device_id="phone-a"))
         relay.poll_task("phone-a")
         relay._state["tasks"][0]["claimed_at"] = time.time() - relay.CLAIM_LEASE_SECONDS - 1
@@ -125,34 +135,34 @@ class RelayQueueTests(unittest.TestCase):
 
     def test_claimed_tasks_count_toward_capacity(self):
         with patch.object(relay, "MAX_TASKS", 1):
-            relay.push_task({"message": "hello"})
+            relay.push_task({"message": command()})
             relay.poll_task("phone-a")
             with self.assertRaises(OverflowError):
-                relay.push_task({"message": "another"})
+                relay.push_task({"message": command()})
 
     def test_stale_pending_does_not_block_new_tasks(self):
         with patch.object(relay, "MAX_TASKS", 1):
-            old = relay.push_task({"message": "old"})
+            old = relay.push_task({"message": command()})
             relay._state["tasks"][0]["created_at"] = time.time() - relay.STALE_PENDING_SECONDS - 1
-            new = relay.push_task({"message": "new"})
+            new = relay.push_task({"message": command()})
             self.assertEqual(relay.get_result(old["id"])["status"], "expired")
             self.assertEqual(relay.poll_task("phone-a")["id"], new["id"])
 
     def test_returned_task_does_not_mutate_queue(self):
-        task = relay.push_task({"message": "hello"})
+        task = relay.push_task({"message": command()})
         task["status"] = "done"
         claimed = relay.poll_task("phone-a")
         claimed["device_id"] = "phone-b"
         self.assertTrue(relay.submit_result(task["id"], True, "ok", device_id="phone-a"))
 
     def test_load_recovers_valid_tasks_from_malformed_state(self):
-        valid = {"id": "valid", "message": "hello", "status": "pending", "created_at": time.time()}
+        valid = {"id": "valid", "message": command(), "status": "pending", "created_at": time.time()}
         self.state_file.write_text(json.dumps({"tasks": [None, {}, valid], "results": []}), encoding="utf-8")
         relay._load()
         self.assertEqual(relay.poll_task("phone-a")["id"], "valid")
 
     def test_failed_atomic_replace_keeps_previous_state(self):
-        relay.push_task({"message": "original"})
+        relay.push_task({"message": command()})
         previous = self.state_file.read_bytes()
         with patch.object(relay.os, "replace", side_effect=OSError("disk full")):
             with self.assertRaises(OSError):
@@ -210,9 +220,9 @@ class RelayHttpTests(unittest.TestCase):
         self.assertIs(body["targeted_tasks"], True)
         self.assertIs(body["targeted_polling"], True)
 
-    def test_query_targeted_poll_claims_only_exact_device_and_leaves_legacy_for_personal(self):
+    def test_query_targeted_poll_claims_only_exact_device_and_leaves_legacy_unclaimed(self):
         legacy = relay.push_task({"message": "personal legacy"})
-        bot = relay.push_task({"message": "bot command", "target_device_id": "bot-1"})
+        bot = relay.push_task({"message": command("screenshot"), "target_device_id": "bot-1"})
         status, body = self.get("/poll?device_id=bot-1&targeted_only=true", "bot-1")
         self.assertEqual(status, 200)
         self.assertEqual(body["task"]["id"], bot["id"])
@@ -222,10 +232,11 @@ class RelayHttpTests(unittest.TestCase):
         self.assertIsNone(body["task"])
         status, body = self.get("/poll", "personal-1")
         self.assertEqual(status, 200)
-        self.assertEqual(body["task"]["id"], legacy["id"])
+        self.assertIsNone(body["task"])
+        self.assertEqual(relay.get_result(legacy["id"])["status"], "pending")
 
     def test_targeted_poll_accepts_query_identity_in_strict_mode(self):
-        task = relay.push_task({"message": "bot command", "target_device_id": "bot-1"})
+        task = relay.push_task({"message": command(), "target_device_id": "bot-1"})
         with patch.object(relay, "REQUIRE_DEVICE_ID", True):
             status, body = self.get("/poll?device_id=bot-1&targeted_only=true")
         self.assertEqual(status, 200)

@@ -161,6 +161,11 @@ def push_task(payload: dict) -> dict:
         if idem_key:
             existing = next((t for t in candidate["tasks"] if t.get("idempotency_key") == idem_key), None)
             if existing is not None:
+                # A retry of the same command returns the same task. The same key
+                # with different content is a client bug: never drop the new
+                # command silently by handing back the old task.
+                if existing.get("message") != str(payload.get("message", "")) or existing.get("target_device_id") != target:
+                    raise ValueError("idempotency_key_conflict")
                 return dict(existing)
         if sum(t.get("status") in {"pending", "claimed", "running"} for t in candidate["tasks"]) >= MAX_TASKS:
             raise OverflowError("pending task queue is full")
@@ -195,6 +200,12 @@ def poll_task(device_id: str | None = None, *, targeted_only: bool = False) -> d
             if targeted_only and task.get("target_device_id") != device_id:
                 continue
             if task.get("target_device_id") and task["target_device_id"] != device_id:
+                continue
+            # A task queued before devices were targeted carries free text for
+            # the retired workflow. No phone can execute it any more, so leave
+            # it pending until it expires on its own instead of letting a
+            # device claim it and report "unknown".
+            if not task.get("target_device_id") and not _replay_safe(task):
                 continue
             task["status"] = "claimed"
             task["claimed_at"] = now

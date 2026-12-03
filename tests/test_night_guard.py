@@ -605,7 +605,8 @@ class NightGuardTests(_GuardFixture):
             {"foreground_package": VIDEO, "shizuku_ready": True, "reported_at": time.time()})
         with self.plugin.device_app._lock:
             self.plugin.device_app._last_status["reported_at"] = time.time() - 600
-        probe = {"success": True, "output": {"foreground_package": VIDEO, "shizuku_ready": True}}
+        probe = {"success": True, "output": {"foreground_package": VIDEO, "shizuku_ready": True,
+                                               "reported_at": time.time()}}
         with patch.object(self.plugin.device_app, "execute", return_value=probe) as run:
             observation = await self.plugin._night_guard_observe()
         self.assertTrue(observation["fresh"])
@@ -1100,6 +1101,11 @@ class AutonomySchedulerTests(unittest.IsolatedAsyncioTestCase):
         self.plugin._companion_care = lambda: Provider()
         self.plugin._night_guard_states[USER] = {"session": "aiocqhttp:FriendMessage:" + USER}
         self.plugin.device_app.record_device_status({"reported_at": time.time()})
+        # R15: the fixture has the scheduler switched off, so nothing may reach
+        # the bridge until the operator turns it on.
+        await self.plugin._autonomy_tick()
+        self.assertEqual(calls, [])
+        self.config["enable_autonomy_scheduler"] = True
         await self.plugin._autonomy_tick()
         self.assertEqual(calls, [(USER, "aiocqhttp:FriendMessage:" + USER, "owner")])
 

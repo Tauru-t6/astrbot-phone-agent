@@ -255,8 +255,8 @@ class RoutinesMixin:
                         or self._device_task_busy(device)):
                     return False
                 state = backend.last_status() or {}
-                received = state.get("received_at")
-                return (type(received) in (float, int) and math.isfinite(received) and 0 <= stamp - received <= 120
+                reported = state.get("reported_at")
+                return (type(reported) in (float, int) and math.isfinite(reported) and 0 <= stamp - reported <= 120
                         and state.get("shizuku_ready") is True and state.get("screen_interactive") is True)
             reservations = self._task_library.due(now=stamp, available=available)
             for entry in reservations:

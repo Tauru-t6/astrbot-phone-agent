@@ -283,7 +283,9 @@ class RelayTargetTests(unittest.TestCase):
                 relay.push_task({"message": "synthetic", "target_device_id": target})
 
     def test_expired_natural_language_claim_is_never_replayed(self):
-        task = relay.push_task({"message": "synthetic Operit action"})
+        # Targeted, as a task queued for a known device would be; its body is
+        # free text, so a claim that expired must never be replayed.
+        task = relay.push_task({"message": "synthetic free-text action", "target_device_id": "phone-a"})
         relay.poll_task("phone-a")
         relay._state["tasks"][0]["claimed_at"] = time.time() - relay.CLAIM_LEASE_SECONDS - 1
         self.assertIsNone(relay.poll_task("phone-a"))
@@ -427,17 +429,25 @@ class PluginBoundaryTests(unittest.IsolatedAsyncioTestCase):
                 backend.register({"device_id": "phone-b", "base_url": "http://phone-b:8260"})
             return {"success": True}
 
+        async def apply(package, action, **kwargs):
+            self.assertEqual(kwargs.get("expected_binding"), backend.binding())
+            calls.append((backend.binding()[0], action))
+            if action == "disable":
+                # The phone is replaced while the first write is in flight.
+                backend.register({"device_id": "phone-b", "base_url": "http://phone-b:8260"})
+            return {"success": True, "verified": True, "package": package}
+
         run = module.PhoneTaskRun.new("synthetic", subject="user", device_id="phone-a")
         run.add_step("observe")
-        run.add_step("open_app", {"package": PACKAGE})
-        run.add_step("home")
-        grant = module.ScopedGrant.issue(subject="user", device_id="phone-a", actions=["open_app", "home"],
+        run.add_step("suspend_app", {"package": PACKAGE})
+        run.add_step("unsuspend_app", {"package": PACKAGE})
+        grant = module.ScopedGrant.issue(subject="user", device_id="phone-a", actions=["suspend_app", "unsuspend_app"],
                                          packages=[PACKAGE], max_steps=2, run_id=run.run_id)
         self.plugin._task_runs.add_grant(grant)
-        with patch.object(backend, "execute", side_effect=execute):
+        with patch.object(backend, "execute", side_effect=execute),                 patch.object(self.plugin, "_apply_app_policy", side_effect=apply):
             result = await self.plugin._task_executor.execute(run, grant=grant, allow_active=True)
         self.assertEqual(result.last_error, "device_changed")
-        self.assertEqual(calls, [("phone-a", "open_app")])
+        self.assertEqual(calls, [("phone-a", "disable")])
 
     async def test_group_cannot_read_private_reminders_without_explicit_scope(self):
         self.plugin._reminders["synthetic"] = {"text": "private synthetic note", "owner": "user", "due": time.time()}

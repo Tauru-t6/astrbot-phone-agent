@@ -4,7 +4,7 @@ author: tauru
 description: |
   AstrBot 手机控制插件：个人版手机负责感知、提醒与夜间守护，Bot 专用机执行逐步核验的界面任务；支持页面结果回传、参数化收藏、接手续跑、限额 Bot 日程、扫码配对与截图辅助。
   Personal phone handles sensing, reminders and night guard; the dedicated Bot phone executes verified UI tasks with grounded results, reusable templates, bounded Bot schedules, device pairing and screenshot assistance.
-version: 0.12.0
+version: 0.12.1
 astrbot_version: ">=4.22.0"
 support_platforms:
   - aiocqhttp

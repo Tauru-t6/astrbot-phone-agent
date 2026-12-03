@@ -36,7 +36,9 @@ DEVICE = "bot-phone"
 class Backend:
     def __init__(self, device):
         self.device = device
-        self.status = {"received_at": time.time(), "shizuku_ready": True, "screen_interactive": True}
+        # Schedules start on the phone's sampling time (R10), never on the
+        # server's receive time.
+        self.status = {"reported_at": time.time(), "shizuku_ready": True, "screen_interactive": True}
     def binding(self): return self.device, 1
     def registration(self): return {"device_id": self.device, "app_version": "0.5.0"}
     def last_status(self): return self.status
@@ -210,7 +212,7 @@ class RoutineTests(unittest.IsolatedAsyncioTestCase):
         row = self.host._task_library.save_schedule(self.schedule_body(template, daily_times=[local_minute],
             quiet_start="", quiet_end="", expires_at=now + 86400), SUBJECT,
             role="bot", role_revision=1, now=minute-60)
-        self.host._devices.backend(DEVICE).status["received_at"] = minute
+        self.host._devices.backend(DEVICE).status["reported_at"] = minute
         await self.host._routine_tick(now=minute+2)
         self.assertEqual(len(self.host.launched), 1)
         run, _ = self.host.launched[0]
@@ -231,9 +233,9 @@ class RoutineTests(unittest.IsolatedAsyncioTestCase):
         backend = self.host._devices.backend(DEVICE)
         backend.status["screen_interactive"] = False
         await self.host._routine_tick(now=minute+2)
-        backend.status["screen_interactive"] = True; backend.status["received_at"] = minute-200
+        backend.status["screen_interactive"] = True; backend.status["reported_at"] = minute-200
         await self.host._routine_tick(now=minute+2)
-        backend.status["received_at"] = minute; self.host.busy.add(DEVICE)
+        backend.status["reported_at"] = minute; self.host.busy.add(DEVICE)
         await self.host._routine_tick(now=minute+2)
         self.assertFalse(self.host.launched)
         self.assertFalse(self.host._task_library.claims)
@@ -268,7 +270,7 @@ class RoutineTests(unittest.IsolatedAsyncioTestCase):
         row = self.host._task_library.save_schedule(self.schedule_body(template, notify=True,
             daily_times=[time.strftime("%H:%M", time.gmtime(minute))], quiet_start="", quiet_end=""),
             SUBJECT, role="bot", role_revision=1, private_session="synthetic:FriendMessage:owner", now=minute-60)
-        self.host._devices.backend(DEVICE).status["received_at"] = minute
+        self.host._devices.backend(DEVICE).status["reported_at"] = minute
         await self.host._routine_tick(now=minute+2)
         run, _ = self.host.launched[0]
         run.status = "done"; run.summary.update(model_calls=2,

@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """Structured command transport to AstrBot Phone Agent App.
 
-This module replaces the Operit bridge when control_backend=app. The phone
+This module drives the phone App when control_backend=app. The phone
 runs AstrBot Phone Agent App, which executes a
 closed set of structured JSON commands through Shizuku, instead of asking an
 on-device agent to interpret natural-language prompts.
@@ -69,7 +69,7 @@ COMMAND_ACTIONS = frozenset({
     "usage_stats",
     "send_notification",
     "ping",
-    # UI automation, at parity with the OperitAI backend. These mutate on-screen
+    # UI automation. These mutate on-screen
     # state, so they are dangerous by default and need on-device confirmation.
     "tap",
     "long_press",
@@ -674,6 +674,11 @@ class DeviceAppBackend:
             return {"success": False, "error_code": "relay_unconfigured", "error": "relay is not configured"}
         deadline = time.monotonic() + timeout
         payload = {"message": json.dumps(envelope, ensure_ascii=False)}
+        # The command id is stable across retries of one command, so a push
+        # whose response was lost cannot create a second Relay task.
+        command_id = envelope.get("command_id")
+        if isinstance(command_id, str) and re.fullmatch(r"[A-Za-z0-9._:-]{1,128}", command_id):
+            payload["idempotency_key"] = command_id
         # Also target ordinary commands that originated from a known registered
         # device, even when the legacy caller did not provide a binding tuple.
         if expected_binding is None and envelope.get("target_device_id"):

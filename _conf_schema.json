@@ -212,7 +212,7 @@
   "night_guard_packages": {
     "type": "text",
     "default": "",
-    "description": "Comma-separated app aliases or package names the night guard watches (video apps). Empty disables the guard even when the switch is on."
+    "description": "Comma-separated app aliases or package names the night guard watches (video apps). Empty uses the built-in video app list."
   },
   "night_guard_exempt_packages": {
     "type": "text",
@@ -281,8 +281,8 @@
   },
   "task_execute_allowed_actions": {
     "type": "text",
-    "default": "open_app,home,back",
-    "description": "Comma-separated write actions the executor may run. A grant can still narrow this per run; listing an action here never overrides the grant."
+    "default": "suspend_app,unsuspend_app",
+    "description": "Comma-separated write actions the fixed-step executor may run on the Personal phone. Only suspend_app and unsuspend_app are accepted there; open, tap, swipe and text input run on the Bot phone through UI tasks. A grant can still narrow this per run; listing an action here never overrides the grant."
   },
   "task_step_timeout_seconds": {
     "type": "int",
