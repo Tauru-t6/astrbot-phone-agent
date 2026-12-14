@@ -97,9 +97,12 @@ def _digest(value):
 
 
 class PairingStore:
-    MAX_DEVICES = 32
-    def __init__(self, path):
+    # Keep old files readable so the owner can retire excess records.
+    MAX_STORED_DEVICES = 32
+
+    def __init__(self, path, *, device_limit=4):
         self.path = Path(path)
+        self.device_limit = device_limit
         self.lock = threading.RLock()
         self.pending = {}
         self.devices = {}
@@ -109,7 +112,7 @@ class PairingStore:
             if self.path.stat().st_size > 128 * 1024: raise ValueError()
             raw = strict_json(self.path.read_text(encoding="utf-8"))
             if (not isinstance(raw, dict) or type(raw.get("version")) is not int or raw.get("version") != 1
-                    or not isinstance(raw.get("devices"), dict) or len(raw["devices"]) > self.MAX_DEVICES): raise ValueError()
+                    or not isinstance(raw.get("devices"), dict) or len(raw["devices"]) > self.MAX_STORED_DEVICES): raise ValueError()
             for device, row in raw["devices"].items():
                 if (not valid_device_id(device) or not isinstance(row, dict) or not isinstance(row.get("device_kind"), str) or row["device_kind"] not in {"personal", "bot"}
                         or not isinstance(row.get("token_hash"), str) or not re.fullmatch(r"[a-f0-9]{64}", row["token_hash"])
@@ -178,8 +181,10 @@ class PairingStore:
             if pending["device_kind"] != kind: raise ValueError("device_kind_mismatch")
             replacing = pending["replace_device_id"]
             if replacing and replacing != device: raise ValueError("device_mismatch")
-            if not replacing and (device in self.devices or device in known_devices): raise ValueError("device_already_exists")
-            if device not in self.devices and len(self.devices) >= self.MAX_DEVICES: raise ValueError("pairing_limit")
+            occupied = set(self.devices).union(known_devices)
+            if not replacing and device in occupied: raise ValueError("device_already_exists")
+            if device not in occupied and len(occupied) >= self.device_limit: raise ValueError("pairing_limit")
+            if device not in self.devices and len(self.devices) >= self.MAX_STORED_DEVICES: raise ValueError("pairing_limit")
             token = "pcd_" + secrets.token_urlsafe(32)
             shared = secrets.token_urlsafe(32)
             row = {"device_kind": kind, "subject": pending["subject"], "token_hash": _digest(token),
@@ -236,6 +241,17 @@ class PairingStore:
             if not valid_device_id(device): raise ValueError("unknown_device")
             if device not in self.devices: raise ValueError("unknown_device")
             devices = {**self.devices, device: {**self.devices[device], "revoked": True}}
+            self._save(devices=devices)
+            self.devices = devices
+            self.pending = {key: row for key, row in self.pending.items() if row["replace_device_id"] != device}
+
+    def forget(self, device):
+        """Delete a revoked device's row so a replacement can pair as new."""
+        with self.lock:
+            if not self.valid: raise ValueError("pairing_storage_invalid")
+            if not valid_device_id(device): raise ValueError("unknown_device")
+            if device not in self.devices: raise ValueError("unknown_device")
+            devices = {key: row for key, row in self.devices.items() if key != device}
             self._save(devices=devices)
             self.devices = devices
             self.pending = {key: row for key, row in self.pending.items() if row["replace_device_id"] != device}

@@ -1,6 +1,6 @@
 # Phone Control · AstrBot 手机控制插件
 
-[完整中文教程](README.zh-CN.md) · [English guide](README.en.md) · [界面任务与双设备](docs/UI_TASKS.md) · [更新日志](CHANGELOG.md) · [0.12 升级说明](docs/RELEASE_0_12.md) · [App API v2](docs/APP_API_V2.md)
+[完整中文教程](README.zh-CN.md) · [English guide](README.en.md) · [界面任务与双设备](docs/UI_TASKS.md) · [更新日志](CHANGELOG.md) · [0.12 升级说明](docs/RELEASE_0_12.md) · [App API v3](docs/APP_API_V2.md)
 
 没人用我就不更新.jpg
 
@@ -16,6 +16,8 @@
 **0.12.0（配套 App 0.6.0）**：架构收敛为双端分工。移除 Operit 后端与其全部入口；个人版收窄为感知/提醒/夜间守护（含新的服务端动作白名单）；`phone_action` 改变手机的动作一律先走用户批准的提案；Relay 队列原子持久化并支持幂等提交；扫码配对中断后可从面板直接恢复。已核验结果回传、参数化收藏、接手续跑和限额 Bot 日程等 0.11 能力全部保留。
 
 **0.12.1（配套 App 0.6.1）**：0.12.0 的修订版，补齐聊天入口的批准步骤、夜间守护对采样时间的检查，以及 App 对出站凭据的来源校验，详见 [0.12.1 修订说明](docs/RELEASE_0_12_1.md)。
+
+**0.12.2（配套 App 0.6.2）** 支持在手机上验证服务器回连和设备身份，加入可在聊天中约定、改期和取消的睡前提醒，修复设备换绑、日程额度和面板保存问题。先升级插件并重启 AstrBot，再安装 [新版 App](https://github.com/Tauru-t6/astrbot-phone-agent-app/releases/tag/v0.6.2)，在「服务器连接」中点「测试已保存连接」。
 
 从 0.11 升级的用户注意：**Operit 后端已整体移除**（`control_backend=operit` 不再可用，默认 `app`），`operit_task` 系列工具、面板任务卡与 `trigger_workflow` 同步下线。个人版 App 若曾用旧版操控主力机，升级后会被服务端与手机端双重拒绝，迁移到 Bot 机即可。
 
@@ -44,10 +46,10 @@
 | Health Connect 健康同步、通知转发、本地提醒 | ✅ | —（Bot 版无健康 SDK 与通知读取） |
 | 夜间守护（警告 + 演练/强制暂停视频应用） | ✅ | — |
 | 聊天提醒（到期回原会话） | ✅ | — |
-| 白名单固定动作（`phone_action`） | 仅感知与暂停/恢复类 | 全量（改动类一律先走提案批准） |
-| 界面任务（观察→选择→执行→核验） | 发起与审批（控制面） | ✅ 唯一执行端 |
+| 白名单固定动作（`phone_action`） | 仅感知与暂停/恢复类 | 通过 `phone_ui_task` 提交界面任务 |
+| 界面任务（观察→选择→执行→核验） | 通过聊天发起和批准 | ✅ 唯一执行端，可审批本机任务 |
 | 截屏/读屏/点击/滑动/输入 | ❌ 双端拒绝 | ✅（危险动作需手机端确认） |
-| 任务收藏、续跑、限额 Bot 日程 | 发起与审批 | ✅ |
+| 任务收藏、续跑、限额 Bot 日程 | 扫码凭据限本机范围 | 管理本机任务并执行 |
 | 扫码配对与设备自检 | ✅ | ✅（定向轮询） |
 
 `adb` 保留为诊断后端；旧配置值 `phone_buddy`、`native_app`、`own_frontend` 映射为 `app`，`operit`/`operitai` 等旧值一律落到 `app`。
@@ -71,7 +73,7 @@ Private Companion <── 可选 companion-context 手机 / 健康摘要
 
 ## 安装与升级
 
-要求 AstrBot 4.22+（面板功能建议 4.25+）。插件市场安装，或：
+核心插件要求 AstrBot 4.22+，专属 Phone Control 页面需要 AstrBot 4.25+。可通过插件市场安装，或运行以下命令。
 
 ```bash
 cd <astrbot-data>/plugins
@@ -107,8 +109,8 @@ uv tool install astrbot && astrbot   # 或 python -m pip install astrbot
 
 **任何改变手机的动作，默认都要人点头**。三层防线：
 
-1. **服务端提案制**：`phone_action` 的可变动作（打开/关闭应用、点击、输入、锁屏等）一律生成待批准任务；仅显式开启 `allow_legacy_direct_phone_action`（只对 ADB 诊断后端有意义）才允许旧式直发。主力机上的感知类动作（状态、电量、定位、使用统计）无需提案。
-2. **范围审批**：界面任务绑定设备、应用、允许输入的原文、完成条件与步数预算，批准在 App「待你决定」或手机悬浮卡片完成；模型只能选节点，不能自造坐标或扩大范围。
+1. **服务端提案制**　使用 App 后端时，`phone_action` 面向个人版。暂停单个应用或默认列表需要批准，解除限制可直接执行。打开应用、点击和输入等操作由 `phone_ui_task` 向 Bot 机提交提案。旧式直发开关仅用于 ADB 诊断后端。
+2. **范围审批**　界面任务绑定设备、应用、允许输入的原文、完成条件与步数预算。核对后在发起者私聊或执行设备的审批界面确认。模型只能选择给定的节点。
 3. **手机端确认**：截屏、读屏、点击、输入、定位等危险动作在手机上弹确认，可在「隐私与自动化」逐项放行（默认仅截图免确认；连续界面任务需在 Bot 机上显式开启「读取界面节点」+「操作界面」并启用 Phone Control 输入法）。
 
 ```text
@@ -174,7 +176,7 @@ uv tool install astrbot && astrbot   # 或 python -m pip install astrbot
 
 Relay 是 `deploy/relay/relay_server.py`，纯标准库，作为直连不可达时的任务队列：
 
-1. 脚本放固定目录，建可写状态目录；改 `phone-agent-relay.service` 模板的 `ExecStart`、`RELAY_STATE`、`ReadWritePaths` 与随机 `RELAY_TOKEN`。
+1. 系统级模板使用动态用户。将脚本放在 `/opt/phone-agent-relay/relay_server.py`，将 `RELAY_TOKEN` 配置在 `/etc/phone-agent-relay.env`（root 所有、0600）。已有队列须先停服备份，迁入 `/var/lib/phone-agent-relay/relay_state.json` 并核实读写权限。
 2. systemd 安装启动，HTTPS 反代提供公网入口；插件填同一 `relay_base_url` / `relay_token`。
 3. App 直接轮询（Bot 版定向轮询 `targeted_only`）；长任务在 5 分钟租约到期前 `POST /renew`，完成后 `POST /result`。
 
@@ -205,6 +207,7 @@ Token 字段不回显，留空保留原值。提醒、时间线正文属个人�
 - **重启后 Shizuku 不可用**：按 Shizuku 页面重新启动并检查授权。
 - **健康无数据/过期**：核对 `health_data_source` 与实际返回来源；Health Connect 检查写入 App、授权和上传；SQLite 检查同步工具与路径。
 - **扫码中断后配不上**（已兑换未注册）：面板对同一设备 ID 生成替换码即可恢复，撤销后重配也走得通。
+- **换机或恢复出厂后，新手机配对完用不了**：新手机是新的设备 ID，旧设备还占着主力机/Bot 的位置。在面板「扫码连接手机」的设备列表里对旧设备点「移除」，再按相同用途重新生成配对码。
 
 ```bash
 python -m pip install quart pytest

@@ -128,9 +128,9 @@ class RuntimeReviewTests(unittest.IsolatedAsyncioTestCase):
         return [json.loads(row) for row in path.read_text(encoding="utf-8").splitlines()]
 
     async def test_task_goal_remains_in_authorized_history_but_not_in_audit(self):
-        secret_goal = "打开合成私密任务标记"
+        secret_goal = "暂停合成私密任务标记"
         run = module.PhoneTaskRun.new(secret_goal, subject="user", device_id="phone-a")
-        run.add_step("open_app", {"package": PACKAGE})
+        run.add_step("suspend_app", {"package": PACKAGE})
         with patch.object(self.plugin, "_start_planned_task", new=AsyncMock(return_value=run)):
             response = await self.app.test_client().post("/astrbot_plugin_phone_agent/app/task/propose", json={"goal": secret_goal})
         self.assertEqual(response.status_code, 200)
@@ -139,7 +139,7 @@ class RuntimeReviewTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn(secret_goal, json.dumps(rows, ensure_ascii=False))
         entry = next(row for row in rows if row["operation"] == "task_proposed")
         self.assertEqual(entry["goal_length"], len(secret_goal))
-        self.assertEqual(entry["actions"], ["open_app"])
+        self.assertEqual(entry["actions"], ["suspend_app"])
 
     async def test_model_reply_and_sent_warning_body_are_not_written_to_audit(self):
         private_reply = "synthetic private reply\nsecond line"

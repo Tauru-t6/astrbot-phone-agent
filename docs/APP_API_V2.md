@@ -1,4 +1,4 @@
-# AstrBot Phone Agent App API v2
+# Phone Control App API v3
 
 This document describes the app-facing dashboard routes. The command envelope
 sent to Android remains schema version 1 and is unchanged.
@@ -7,6 +7,17 @@ The routes are registered below the plugin prefix
 `/astrbot_plugin_phone_agent`. AstrBot's dashboard authentication protects the
 routes; write routes additionally reject a different `Origin`. They do not
 perform an Android health probe unless explicitly requested by a device route.
+
+## Device connection check
+
+`GET /app/diagnostics?device_id=<id>` returns registration and heartbeat
+information with `direct_verified` set to `null`. Add `&probe_direct=true`
+to request a read-only `/health` check from the plugin to that phone.
+`direct_verified` is true only when the phone reports the requested ID and
+the device binding is still current. Older phones may omit the ID, in which
+case the plugin returns false. This check covers the direct route only.
+The personal app listens on port 8260 and the Bot app on port 8261 when
+configured for direct commands. Relay polling has its own status.
 
 ## Runtime safety checks
 
@@ -272,14 +283,18 @@ outside it is refused on both sides.
 
 | Group | Actions |
 | --- | --- |
-| Device | `status`, `ping`, `foreground_app` |
+| Device | `status`, `quick_status`, `ping`, `foreground_app` |
 | Apps | `open_app`, `close_app`, `suspend_app`, `unsuspend_app`, `suspend_video_apps`, `unsuspend_video_apps` |
 | Keys | `back`, `home`, `lock_screen`, `wake_screen`, `key_event` |
 | Screen read | `screen_text`, `screenshot`, `usage_stats` |
 | UI automation | `tap`, `long_press`, `swipe`, `scroll`, `input_text` |
+| Bound UI tasks | `ui_snapshot`, `ui_action`, `ui_visual_snapshot`, `ui_visual_action` |
 | Other | `location`, `send_notification` |
 
-UI automation brings App mode to parity with the OperitAI backend. Arguments:
+The full set applies to the Bot build. The personal build accepts `ping`,
+`status`, `quick_status`, `foreground_app`, `location`, `usage_stats`,
+`send_notification` and the four suspend/unsuspend commands. The chat tool
+`phone_ui_task` proposes a scoped Bot task. Low-level input arguments follow.
 
 - `tap`: `x`, `y` (0..10000)
 - `long_press`: `x`, `y`, optional `duration_ms` (100..10000, default 500)
@@ -294,12 +309,11 @@ reaches `sh -c`.
 
 ### Confirmation
 
-Actions in `DANGEROUS_ACTIONS` change device state or expose screen content, so
-the app shows an on-device dialog before running them. That now includes
-`screen_text`, `screenshot`, and every UI-automation action. The user can opt
-individual actions out in the app under 纸笺 → 隐私与自动化; the default
-pre-approves only `screenshot`, which is delivered to the user's own
-conversation.
+The app checks `DANGEROUS_ACTIONS` locally, including `screen_text`,
+`screenshot` and UI automation. The user can opt specific actions out in
+隐私与自动化. The Bot build defaults to allowing `screenshot` without a
+second prompt. The personal build starts with an empty opt-out list.
+The server approval flag applies only to `suspend_app` and `unsuspend_app`.
 
 ## Screenshots
 
@@ -311,8 +325,9 @@ writing to the gallery:
 ```
 
 The app scales the longest edge to 1600 px and encodes JPEG at quality 75, and
-refuses anything above 2.2 MB. The plugin decodes it to a temporary file and
-sends it into the conversation that asked. The `phone_screenshot` tool is the
+refuses anything above 2.2 MB. The plugin decodes the image into its screenshot
+directory and sends it to the requesting conversation. The plugin keeps the
+latest 20 files by default. The `phone_screenshot` tool is the
 LLM entry point and requires `enable_screenshot_tool`.
 
 ## Forwarded notifications
@@ -332,15 +347,24 @@ from backups you publish.
 
 ## Direct transport
 
-`app_direct_urls` is a comma-separated ordered list. Configured URLs are tried
-before URLs announced by app registration, so an old Tailscale-only registration
-cannot displace the preferred LAN URL. Each candidate gets a three-second
-health probe and shares one command timeout budget. A result must match
-`type=result`, schema version, command ID and action. The `output` field may be
-a JSON encoded string; when it contains an object or array it is decoded before
-being returned to tools. A matching `success:false` result is final and is not
-replayed through another endpoint or relay. Only transport failures try the
-next URL or relay, reusing the same command ID.
+`app_direct_urls` lists alternate addresses for the same personal phone.
+The plugin considers these addresses before the registration list and may
+reuse the last reachable URL first. Secondary phones use their own registered
+addresses. A health probe gets up to 1.5 seconds per candidate. Direct and
+Relay attempts share a single command timeout budget.
+
+A result must match `type=result`, schema version, command ID and action.
+An `output` string containing a JSON object or array is decoded for tools.
+A matching rejection is final. After a UI command is posted, a lost response
+leaves its outcome unknown. Other transport failures may try a different
+route with the same command ID.
+
+The phone stores a command identity digest and a recovery marker before
+execution. The local receipt journal retains up to 4,096 entries and 2 MiB.
+Under pressure it protects the last 600 seconds of receipts and refuses new
+work if those entries alone fill the journal. A replay of a successful
+screenshot, screen text or location read returns `result_not_cached`.
+Replaying a successful UI snapshot returns `ui_snapshot_expired`.
 
 ### Attempt windows and transport error codes
 
@@ -387,8 +411,9 @@ otherwise the heartbeat is rejected with HTTP 400.
 
 `screen_interactive` is `true` when the screen is on, `false` when off, and
 absent/null when the state cannot be read — the night guard never treats
-unknown as on. `reported_at` is clamped to the server receive time when the
-phone clock is more than 5 minutes off, so a skewed clock cannot伪造 freshness.
+unknown as on. For heartbeats, the server records missing or invalid
+`reported_at` values and clock differences over five minutes as `null`.
+`received_at` is the server receipt time and is used for diagnostics only.
 
 ## Night guard
 

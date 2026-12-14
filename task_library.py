@@ -436,6 +436,9 @@ class TaskLibrary:
                "last_slots": [], "daily_counts": {}, "last_status": "ready", "last_result_hash": ""}
         with self.lock:
             self._ensure()
+            template_row = self.templates.get(row["template_id"])
+            if template_row is None or template_row.get("subject") != subject:
+                raise ValueError("template_not_found")
             existing = self.schedules.get(schedule_id)
             if existing and existing.get("subject") != subject: raise ValueError("schedule_not_found")
             if not existing and len(self.schedules) >= self.MAX_SCHEDULES: raise ValueError("schedule_limit")
@@ -485,9 +488,11 @@ class TaskLibrary:
             self._ensure(); schedules = copy.deepcopy(self.schedules); claims = copy.deepcopy(self.claims)
             reserved = []
             busy_schedules = {v.get("schedule_id") for v in claims.values() if v.get("status") in {"reserved", "started"}}
+            reserved_devices = {v.get("device_id") for v in claims.values() if v.get("status") in {"reserved", "started"}}
             for row in schedules.values():
                 if (not row["enabled"] or row["expires_at"] <= stamp or row["approved_at"] > stamp
                         or row["schedule_id"] in busy_schedules
+                        or row["device_id"] in reserved_devices
                         or row["used_runs"] >= row["max_runs"]
                         or row["model_calls_reserved"] + row["per_run_model_calls"] > row["max_model_calls"]):
                     continue
@@ -513,6 +518,8 @@ class TaskLibrary:
                          "reserved_at": stamp, "slot": slot, "status": "reserved", "run_id": "",
                          "model_limit": row["per_run_model_calls"]}
                 claims[claim_id] = claim
+                busy_schedules.add(row["schedule_id"])
+                reserved_devices.add(row["device_id"])
                 reserved.append({"claim": copy.deepcopy(claim), "schedule": copy.deepcopy(row)})
             if not reserved: return []
             if len(claims) > self.MAX_CLAIMS:
@@ -546,8 +553,10 @@ class TaskLibrary:
             claims = copy.deepcopy(self.claims); claims[claim_id].update(status="started", run_id=run_id)
             self._commit(claims=claims)
 
-    def finish_claim(self, claim_id, *, status, model_calls=0, result=None, now=None):
+    def finish_claim(self, claim_id, *, status, model_calls=0, result=None, refund_reservation=False, now=None):
         stamp = time.time() if now is None else _stamp(now)
+        if type(refund_reservation) is not bool:
+            raise ValueError("invalid_reservation_refund")
         with self.lock:
             self._ensure(); claim = self.claims.get(claim_id)
             if not claim or claim["status"] not in {"reserved", "started"}: return None
@@ -559,6 +568,15 @@ class TaskLibrary:
             if row and row["revision"] == claim["revision"]:
                 row["last_status"] = status
                 row["actual_model_calls"] += model_calls
+                if refund_reservation and status == "skipped":
+                    row["used_runs"] = max(0, row["used_runs"] - 1)
+                    row["model_calls_reserved"] = max(0, row["model_calls_reserved"] - claim["model_limit"])
+                    day = claim["slot"].split("T", 1)[0]
+                    remaining_for_day = max(0, row["daily_counts"].get(day, 0) - 1)
+                    if remaining_for_day:
+                        row["daily_counts"][day] = remaining_for_day
+                    else:
+                        row["daily_counts"].pop(day, None)
                 fingerprint = result_fingerprint(result) if status == "done" else ""
                 changed = bool(fingerprint and fingerprint != row["last_result_hash"])
                 if fingerprint: row["last_result_hash"] = fingerprint

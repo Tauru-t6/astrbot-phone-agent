@@ -52,6 +52,27 @@ class PairingTests(unittest.TestCase):
         replacement=self.code(replace_device_id="bot-a")
         self.assertTrue(self.redeem(replacement,known_devices=["bot-a"])["success"])
 
+    def test_pairing_limit_counts_the_union_and_keeps_replacement_available(self):
+        known = ["primary", "bot-b", "bot-c", "bot-d"]
+        code = self.code()
+        with self.assertRaisesRegex(ValueError, "pairing_limit"):
+            self.redeem(code, known_devices=known)
+        self.redeem(code, known_devices=known[:3])
+        self.redeem(self.code(replace_device_id="bot-a"), known_devices=known[:3] + ["bot-a"])
+        with self.assertRaisesRegex(ValueError, "pairing_limit"):
+            self.store.redeem({"code": self.code()["code"], "device_id": "bot-new", "device_kind": "bot"},
+                              known_devices=known[:3], now=1001)
+
+    def test_legacy_oversized_store_is_still_readable_for_cleanup(self):
+        self.store.device_limit = 32
+        for i in range(5):
+            self.store.redeem({"code": self.code()["code"], "device_id": f"bot-{i}", "device_kind": "bot"}, now=1001)
+        loaded = pairing.PairingStore(self.path)
+        self.assertTrue(loaded.valid)
+        loaded.revoke("bot-4")
+        loaded.forget("bot-4")
+        self.assertEqual(len(loaded.devices), 4)
+
     def test_revoke_persists_and_never_uses_shared_legacy_secret(self):
         result=self.redeem(self.code());self.store.revoke("bot-a")
         reloaded=pairing.PairingStore(self.path)
@@ -109,6 +130,28 @@ class PairingTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError,'expired'):
                 self.store.redeem({'code':code['code'],'device_id':'bot-a','device_kind':'bot'})
         self.assertEqual(self.store.public(),[])
+
+    def test_forget_deletes_a_revoked_device_and_its_pending_replacement_code(self):
+        data=self.redeem(self.code());self.store.revoke("bot-a")
+        replacement=self.code(replace_device_id="bot-a")
+        self.store.forget("bot-a")
+        self.assertEqual(self.store.public(),[])
+        self.assertIsNone(self.store.authenticate(data["device_token"]))
+        self.assertEqual(self.store.credential("bot-a"),(False,""))
+        self.assertEqual(pairing.PairingStore(self.path).public(),[])
+        with self.assertRaises(ValueError):
+            self.store.redeem({"code":replacement["code"],"device_id":"bot-a","device_kind":"bot"},now=1002)
+        # The id is free again, so the same phone may pair once more.
+        fresh=self.code()
+        self.assertTrue(self.store.redeem({"code":fresh["code"],"device_id":"bot-a","device_kind":"bot"},now=1003)["success"])
+        with self.assertRaisesRegex(ValueError,"unknown_device"):self.store.forget("missing")
+        with self.assertRaisesRegex(ValueError,"unknown_device"):self.store.forget("../bot-a")
+
+    def test_a_failed_forget_write_keeps_the_device_row(self):
+        data=self.redeem(self.code())
+        with patch.object(self.store,"_save",side_effect=OSError("synthetic disk failure")):
+            with self.assertRaises(OSError):self.store.forget("bot-a")
+        self.assertEqual(self.store.credential("bot-a"),(True,data["shared_token"]))
 
 
 class GatewayTests(unittest.IsolatedAsyncioTestCase):

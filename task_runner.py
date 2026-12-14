@@ -19,7 +19,6 @@ Design notes
 import asyncio
 import json
 import math
-import os
 import time
 import uuid
 from contextvars import ContextVar
@@ -28,7 +27,15 @@ from pathlib import Path
 from typing import Any, Callable
 
 from astrbot.api import logger
+
+try:
+    from .storage import write_json_atomic
+except ImportError:
+    from storage import write_json_atomic
+
 CURRENT_TASK_BINDING: ContextVar[tuple[str, int] | None] = ContextVar("phone_task_binding", default=None)
+# True only while the executor runs a task whose grant came from a user's approval.
+CURRENT_TASK_APPROVED: ContextVar[bool] = ContextVar("phone_task_approved", default=False)
 
 # ---------------------------------------------------------------- constants
 
@@ -667,22 +674,11 @@ class TaskRunStore:
             "grant_usage": dict(self._grant_usage),
             "approvals": [item.to_dict() for item in self._approvals.values()][-50:],
         }
-        temporary = self._path.with_name(self._path.name + "." + uuid.uuid4().hex + ".tmp")
         try:
-            self._path.parent.mkdir(parents=True, exist_ok=True)
-            with temporary.open("w", encoding="utf-8") as handle:
-                json.dump(payload, handle, ensure_ascii=False, indent=2, allow_nan=False)
-                handle.flush()
-                os.fsync(handle.fileno())
-            os.replace(temporary, self._path)
+            write_json_atomic(self._path, payload)
             return True
         except (OSError, ValueError):
             return False
-        finally:
-            try:
-                temporary.unlink(missing_ok=True)
-            except OSError:
-                pass
 
     def _ordered(self) -> list[PhoneTaskRun]:
         return sorted(self._runs.values(), key=lambda run: run.created_at, reverse=True)
@@ -822,16 +818,33 @@ class TaskPlanner:
                 self._packages[hint] = package
 
     def resolve(self, text: str) -> str:
+        """The app a sentence names, or "".
+
+        The longest matching name wins: with both 抖音 and 抖音极速版
+        configured, "暂停抖音极速版" must not stop at 抖音.
+        """
         lowered = text.lower()
-        for hint, package in self._packages.items():
-            if hint.lower() in lowered:
-                return package
-        return ""
+        matches = [(hint.lower(), package) for hint, package in self._packages.items()
+                   if hint and hint.lower() in lowered]
+        if not matches:
+            return ""
+        return max(matches, key=lambda item: (len(item[0]), item[1]))[1]
+
+    # A sentence that says not to do something must never become a command.
+    # "别让抖音运行" is the one 别 phrase that asks for an action, so it is
+    # removed before the check rather than added to the command words.
+    NEGATION = ("不要", "不用", "别", "不许", "不能", "不想", "不是", "并非", "如果", "除非", "暂时不", "先不")
+    SUSPEND_WORDS = ("暂停", "禁掉", "限制", "别让", "停用", "冻结")
+    RESTORE_WORDS = ("恢复", "解除", "解禁", "启用", "放行")
 
     def plan(self, goal: str, *, foreground: str = "") -> list[PlannedStep]:
         text = _short(goal, 200)
         steps = [PlannedStep("observe", {}, "先拿到一次新鲜观察")]
         if not text:
+            return steps
+        wording = text.replace("别让", "")
+        if any(word in wording for word in self.NEGATION):
+            # "不要暂停抖音" and "别关闭快手" are refusals, not requests.
             return steps
         if any(word in text for word in ("截图", "截屏", "截个图", "截一张")):
             steps.append(PlannedStep("screenshot", {}, "只读截图"))
@@ -842,11 +855,15 @@ class TaskPlanner:
             steps.append(PlannedStep("back", {}, "按一次返回，用前台变化核验"))
             return steps
         package = self.resolve(text)
-        if package and any(word in text for word in ("暂停", "禁掉", "关掉", "关闭", "限制", "别让")):
+        if package and any(word in text for word in self.SUSPEND_WORDS):
             steps.append(PlannedStep("suspend_app", {"package": package}, "需要 grant 覆盖该包"))
+        elif package and any(word in text for word in self.RESTORE_WORDS):
+            steps.append(PlannedStep("unsuspend_app", {"package": package}, "需要 grant 覆盖该包"))
         elif package and "打开" in text:
             steps.append(PlannedStep("open_app", {"package": package}, "需要 grant 覆盖该包"))
-        if not package and any(word in text for word in ("暂停", "禁掉", "限制")):
+        # 关闭/关掉 an app is not the same as suspending it: closing is left to
+        # a UI task on the Bot phone and is not guessed at here.
+        if not package and any(word in text for word in self.SUSPEND_WORDS):
             steps.append(PlannedStep("observe", {}, "目标里没有可识别的应用，只观察"))
         return steps
 
@@ -1076,7 +1093,8 @@ class TaskExecutor:
             except asyncio.TimeoutError:
                 return verdict, observation
             verdict = self._verify(step.action, step.args, result, observation, before)
-            if verdict.ok and (verdict.observed_at is None or verdict.observed_at < step.started_at):
+            device_verdict = step.action in {"suspend_app", "unsuspend_app"}
+            if verdict.ok and not device_verdict and (verdict.observed_at is None or verdict.observed_at < step.started_at):
                 verdict = Verdict(False, "observation_before_command", "", verdict.command_success,
                                   verdict.verified, verdict.observed_at)
             if verdict.ok or time.monotonic() >= deadline:
@@ -1098,15 +1116,25 @@ class TaskExecutor:
         foreground = _short((observation or {}).get("foreground_package"), 160)
         before_foreground = _short((before or {}).get("foreground_package"), 160)
 
-        if observation is None:
+        # The phone verifies a suspend or restore itself by reading the package
+        # state back. That answer is the verdict: a foreground probe taken a
+        # moment later can still name an app that is being torn down, and a
+        # probe that did not answer says nothing about the package state.
+        device_verdict = {"suspend_app", "unsuspend_app"}
+        if observation is None and action not in device_verdict:
             return Verdict(False, "stale_observation", "", success, verified, None)
         if not success:
             return Verdict(False, "command_failed", _short(result.get("error"), 120),
                            success, verified, observed_at)
+        if action == "suspend_app" or action == "unsuspend_app":
+            ok = verified
+            return Verdict(ok, "ok" if ok else "not_verified",
+                           f"foreground={foreground}" if action == "suspend_app" else _short(result.get("error"), 120),
+                           success, verified, observed_at)
         # An empty foreground is a failed probe, not evidence of a change. Without
         # this, "home" compared "" against the previous package and reported
         # success while nothing had happened.
-        foreground_actions = {"open_app", "close_app", "suspend_app", "home", "back"}
+        foreground_actions = {"open_app", "close_app", "home", "back"}
         if action in foreground_actions and not foreground:
             return Verdict(False, "observation_empty", "probe returned no package",
                            success, verified, observed_at)
@@ -1117,13 +1145,6 @@ class TaskExecutor:
         if action == "close_app":
             ok = foreground != package
             return Verdict(ok, "ok" if ok else "still_foreground", f"foreground={foreground}", success, verified, observed_at)
-        if action == "suspend_app":
-            ok = success and verified and foreground != package
-            reason = "ok" if ok else ("not_verified" if not verified else "still_foreground")
-            return Verdict(ok, reason, f"foreground={foreground}", success, verified, observed_at)
-        if action == "unsuspend_app":
-            ok = success and verified
-            return Verdict(ok, "ok" if ok else "not_verified", _short(result.get("error"), 120), success, verified, observed_at)
         if action == "lock_screen":
             ok = observation.get("screen_interactive") is False
             return Verdict(ok, "ok" if ok else "screen_still_on", "", success, verified, observed_at)
@@ -1160,6 +1181,31 @@ class TaskExecutor:
         except Exception:
             return False
         return bool(isinstance(result, dict) and result.get("success"))
+
+    async def _release_unfinished(self, run: PhoneTaskRun, grant: ScopedGrant | None,
+                                  rolled_back: int, restore_pending: int) -> tuple[int, int]:
+        """Restore apps this run suspended and never put back before it failed.
+
+        A suspension counts only when its own step succeeded; one whose outcome
+        is unknown is left to the lease it registered, which retries the
+        restore on its own.
+        """
+        restored: set[str] = set()
+        suspended: set[str] = set()
+        for step in run.steps:
+            package = _short(step.args.get("package"), 160)
+            if not package:
+                continue
+            if step.action == "suspend_app" and step.status == STEP_DONE:
+                suspended.add(package)
+            elif step.action == "unsuspend_app" and step.status == STEP_DONE:
+                restored.add(package)
+        for package in sorted(suspended - restored):
+            if await self._rollback(run, {"package": package}, grant):
+                rolled_back += 1
+            else:
+                restore_pending += 1
+        return rolled_back, restore_pending
 
     # -- main loop
 
@@ -1200,9 +1246,14 @@ class TaskExecutor:
         self._executing.add(run.run_id)
         self._store.add_run(run)
         token = None
+        approved = None
         if self._device_binding is not None:
             generation = run.summary.setdefault("device_generation", self._device_binding()[1])
             token = CURRENT_TASK_BINDING.set((run.device_id, generation))
+            # Whether the user approved this run: only such a step may ignore
+            # the multi-step task switch. A manually issued grant may not.
+            approved = CURRENT_TASK_APPROVED.set(
+                grant is not None and getattr(grant, "source", "") == GRANT_SOURCE_APPROVAL)
         try:
             return await self._execute(run, grant=grant, now=now, allow_active=allow_active)
         except asyncio.CancelledError:
@@ -1233,6 +1284,8 @@ class TaskExecutor:
         finally:
             if token is not None:
                 CURRENT_TASK_BINDING.reset(token)
+            if approved is not None:
+                CURRENT_TASK_APPROVED.reset(approved)
             self._executing.discard(run.run_id)
 
     async def _execute(self, run: PhoneTaskRun, *, grant: ScopedGrant | None = None,
@@ -1392,6 +1445,12 @@ class TaskExecutor:
             if observation is not None:
                 before = observation
 
+        if run.status == RUN_FAILED:
+            # A run that stops halfway must not leave an app suspended with no
+            # step left to restore it. This covers a suspension that succeeded
+            # and was followed by a step that was refused or could not run.
+            counts["rolled_back"], counts["restore_pending"] = await self._release_unfinished(
+                run, grant, counts["rolled_back"], counts["restore_pending"])
         if run.cancel_requested:
             run.transition(RUN_CANCELLED, error="cancelled")
         elif run.status in {RUN_EXECUTING, RUN_VERIFYING}:

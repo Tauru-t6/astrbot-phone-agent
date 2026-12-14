@@ -2,7 +2,7 @@
 set -euo pipefail
 umask 077
 
-ROOT_DIR="${XIAOMI_SYNC_DIR:-/home/tauru/data/xiaomi_health_sync}"
+ROOT_DIR="${XIAOMI_SYNC_DIR:-$HOME/data/xiaomi_health_sync}"
 DATA_DIR="${HEALTH_DATA_DIR:-$ROOT_DIR/data}"
 PYTHON="${XIAOMI_SYNC_PYTHON:-$ROOT_DIR/.venv/bin/python}"
 DAYS="${HEALTH_SYNC_DAYS:-7}"

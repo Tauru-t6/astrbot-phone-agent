@@ -259,39 +259,62 @@ class RoutinesMixin:
                 return (type(reported) in (float, int) and math.isfinite(reported) and 0 <= stamp - reported <= 120
                         and state.get("shizuku_ready") is True and state.get("screen_interactive") is True)
             reservations = self._task_library.due(now=stamp, available=available)
-            for entry in reservations:
-                row, claim = entry["schedule"], entry["claim"]
-                if not self._routines_enabled() or available(row) is not True:
-                    self._task_library.finish_claim(claim["claim_id"], status="skipped", now=stamp)
-                    continue
-                run = approval = None
+            pending = iter(reservations)
+            try:
+                for entry in pending:
+                    await self._launch_routine(entry["schedule"], entry["claim"], available)
+            finally:
+                # A cancelled tick may already have reserved other phones.
+                for entry in pending:
+                    self._close_unlaunched_claim(entry["claim"]["claim_id"], uncertain=False)
+
+    def _close_unlaunched_claim(self, claim_id, *, uncertain):
+        try:
+            self._task_library.finish_claim(claim_id, status="interrupted" if uncertain else "skipped",
+                                            refund_reservation=not uncertain)
+        except (ValueError, OSError):
+            logger.warning("Phone Control could not persist a scheduled task interruption")
+
+    async def _launch_routine(self, row, claim, available):
+        run = approval = None
+        uncertain = launched = False
+        try:
+            if not self._routines_enabled() or available(row) is not True:
+                return
+            run, approval = self._create_ui_proposal(copy.deepcopy(row["scope"]), row["subject"],
+                requester_device_id=row.get("requester_device_id", ""), umo=row.get("private_session", ""))
+            run.summary.update(routine_schedule_id=row["schedule_id"], routine_revision=row["revision"],
+                routine_claim_id=claim["claim_id"], routine_model_limit=row["per_run_model_calls"],
+                routine_approved_at=row["approved_at"], template_id=row["template_id"])
+            if row.get("recipe"):
+                run.summary["recipe_hint"] = copy.deepcopy(row["recipe"])
+            self._task_library.bind_claim(claim["claim_id"], run.run_id)
+            if not self._task_runs.save() or self._routine_run_allowed(run) is not True:
+                return
+            # Only an explicit rejection proves that no launch took place.
+            uncertain = True
+            _, status = await self._launch_ui_task(run, approval)
+            launched = status == 202
+            uncertain = False
+            if launched:
+                self._audit("scheduled_ui_task_started", schedule_id=row["schedule_id"], run_id=run.run_id,
+                            device_id=run.device_id)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.warning("Phone Control scheduled task dispatch failed")
+        finally:
+            # The background task owns completion once the launcher creates it.
+            running = run is not None and run.run_id in getattr(self, "_ui_handles", {})
+            if not launched and not running:
                 try:
-                    run, approval = self._create_ui_proposal(copy.deepcopy(row["scope"]), row["subject"],
-                        requester_device_id=row.get("requester_device_id", ""), umo=row.get("private_session", ""))
-                    run.summary.update(routine_schedule_id=row["schedule_id"], routine_revision=row["revision"],
-                        routine_claim_id=claim["claim_id"], routine_model_limit=row["per_run_model_calls"],
-                        routine_approved_at=row["approved_at"], template_id=row["template_id"])
-                    if row.get("recipe"): run.summary["recipe_hint"] = copy.deepcopy(row["recipe"])
-                    self._task_library.bind_claim(claim["claim_id"], run.run_id)
-                    if not self._task_runs.save(): raise ValueError("storage_unavailable")
-                    if self._routine_run_allowed(run) is not True: raise ValueError("schedule_revoked")
-                    # Full, finite standing consent was recorded by schedule_save.
-                    # The regular launcher still issues a fresh run-bound grant.
-                    response, status = await self._launch_ui_task(run, approval)
-                    if status != 202:
-                        approval.decide(False, reason="schedule_launch_failed")
-                        run.cancel("schedule_launch_failed")
+                    if approval is not None:
+                        approval.decide(False, reason="schedule_unavailable")
+                    if run is not None:
+                        run.cancel("schedule_unavailable")
                         self._task_runs.save()
-                        self._task_library.finish_claim(claim["claim_id"], status="skipped")
-                    else:
-                        self._audit("scheduled_ui_task_started", schedule_id=row["schedule_id"], run_id=run.run_id, device_id=run.device_id)
-                except asyncio.CancelledError:
-                    if run is not None: run.cancel_requested = True
-                    raise
-                except (ValueError, OSError):
-                    if approval is not None: approval.decide(False, reason="schedule_unavailable")
-                    if run is not None: run.cancel("schedule_unavailable"); self._task_runs.save()
-                    self._task_library.finish_claim(claim["claim_id"], status="skipped")
+                finally:
+                    self._close_unlaunched_claim(claim["claim_id"], uncertain=uncertain)
 
     def _routine_run_allowed(self, run):
         claim_id = run.summary.get("routine_claim_id")
@@ -328,7 +351,7 @@ class RoutinesMixin:
         lines.append("运行记录：" + run.run_id)
         try:
             outcome = await asyncio.wait_for(self.context.send_message(session, MessageChain().message("\n".join(lines))), timeout=20)
-            if outcome is False:
+            if outcome is False or outcome is None:
                 self._audit("task_schedule_notification_failed", schedule_id=row["schedule_id"], run_id=run.run_id)
             else:
                 self._audit("task_schedule_notified", schedule_id=row["schedule_id"], run_id=run.run_id)

@@ -37,7 +37,7 @@
   "app_direct_urls": {
     "type": "text",
     "default": "",
-    "description": "Comma-separated ordered App endpoints, e.g. http://phone-lan.example:8260,http://phone-tailnet.example:8260. Configured endpoints precede registration."
+    "description": "Ordered, comma-separated addresses of the same personal phone (port 8260). Configured addresses precede auto-discovered ones. Bot phones register their own addresses on port 8261."
   },
   "app_command_timeout_seconds": {
     "type": "int",

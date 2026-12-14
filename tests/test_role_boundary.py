@@ -1,6 +1,7 @@
 """R03: chat entry points and the Personal / Bot execution boundary."""
 from __future__ import annotations
 
+import asyncio
 import base64
 import json
 import tempfile
@@ -26,7 +27,7 @@ class RoleBoundaryTests(unittest.IsolatedAsyncioTestCase):
                        "app_aliases_json": json.dumps({"抖音": VIDEO})}
         for key in ("reminders_path", "app_state_path", "audit_log_path", "tasks_path", "policy_state_path",
                     "notification_path", "task_runs_path", "night_guard_state_path", "care_status_path",
-                    "health_connect_path"):
+                    "health_connect_path", "bedtime_state_path"):
             self.config[key] = str(Path(self.temp.name) / (key + ".json"))
         from quart import Quart
         self.app = Quart(__name__ + self.temp.name)
@@ -104,6 +105,24 @@ class RoleBoundaryTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(self.plugin._task_runs.pending_for("other"))
         self.assertIsNone(await self.plugin._chat_task_decision("other", "批准"))
         self.assertEqual(approval.status, "pending")
+
+    async def test_legacy_adb_setting_does_not_change_personal_app_approval(self):
+        self.config["allow_legacy_direct_phone_action"] = True
+        result = await self.suspend_from_chat("phone_action")
+        self.assertTrue(result["awaiting_approval"])
+        self.assertEqual(self.writes(), [])
+
+    async def test_chat_approval_does_not_depend_on_the_task_switch(self):
+        """A suspension the user asked for is approved in chat, switch or not."""
+        for task_execute in (False, True):
+            with self.subTest(enable_task_execute=task_execute):
+                self.config["enable_task_execute"] = task_execute
+                result = await self.suspend_from_chat("phone_app_policy")
+                approval = self.plugin._task_runs.approval(result["approval_id"])
+                event = self.event()
+                event.get_messages = lambda: [type("Reply", (), {"text": "批准"})()]
+                await self.plugin.on_private_message(event)
+                self.assertEqual(approval.status, "approved", "the reply must reach the proposal")
 
     async def test_restoring_an_app_stays_direct(self):
         """Releasing a suspension is the one policy change that needs no approval."""
@@ -196,14 +215,321 @@ class RoleBoundaryTests(unittest.IsolatedAsyncioTestCase):
         }
         self.assertEqual([target["user_id"] for target in self.plugin._care_targets()], ["owner"])
 
+    async def test_only_an_approved_suspension_skips_the_phone_confirmation(self):
+        """The phone asks again unless the server says a human already approved."""
+        # A separate backend: the fixture replaces the registered phone's
+        # execute() with a stub, and this test needs the real transport path.
+        posted = []
+
+        def http_json(url, token, method="GET", payload=None, timeout=15.0):
+            if method != "POST":
+                return {"success": True, "app_version": "0.6.1"}
+            posted.append(payload)
+            return {"type": "result", "schema_version": 1, "command_id": payload["command_id"],
+                    "action": payload["action"], "success": True,
+                    "output": json.dumps({"package": VIDEO, "state": "suspended", "verified": True})}
+
+        backend = module.DeviceAppBackend(self.config, self.plugin._audit)
+        backend._http_json = http_json
+        backend.register({"device_id": "lab-phone", "base_url": "http://lab-phone:8260", "app_version": "0.6.1"})
+        self.assertFalse(backend.relay_enabled())
+
+        def flags():
+            return [(envelope["action"], envelope["dangerous"], envelope.get("human_approved")) for envelope in posted]
+
+        # Any ordinary caller: the phone asks again.
+        backend.execute("suspend_app", {"package": VIDEO}, expected_binding=backend.binding())
+        self.assertEqual(flags(), [("suspend_app", True, None)])
+
+        # Only the executor's step of an approved run lifts the second request.
+        posted.clear()
+        backend.execute("suspend_app", {"package": VIDEO}, expected_binding=backend.binding(), human_approved=True)
+        self.assertEqual(flags(), [("suspend_app", True, True)])
+
+        # The exemption never spreads to any other action.
+        posted.clear()
+        backend.execute("send_notification", {"title": "x", "text": "y"}, expected_binding=backend.binding(),
+                        human_approved=True)
+        self.assertEqual(flags(), [("send_notification", True, None)])
+
+        # The task action asks for that permission only inside an approved run.
+        self.plugin.device_app = backend
+        binding = backend.binding()
+        in_run = {"package": VIDEO, "_expected_device_id": binding[0], "_expected_generation": binding[1]}
+        self.config["enable_task_execute"] = False
+        posted.clear()
+        refused = await self.plugin._task_act("suspend_app", in_run)
+        self.assertEqual(refused["error_code"], "disabled")
+        self.assertEqual(posted, [], "nothing reaches the phone outside an approved run")
+        token = module.CURRENT_TASK_BINDING.set(binding)
+        try:
+            # A run whose grant was issued by hand did not get the user's
+            # approval, so it still depends on the task switch.
+            unapproved = module.CURRENT_TASK_APPROVED.set(False)
+            try:
+                refused = await self.plugin._task_act("suspend_app", in_run)
+            finally:
+                module.CURRENT_TASK_APPROVED.reset(unapproved)
+            self.assertEqual(refused["error_code"], "disabled")
+            self.assertEqual(posted, [])
+            approved = module.CURRENT_TASK_APPROVED.set(True)
+            try:
+                result = await self.plugin._task_act("suspend_app", in_run)
+            finally:
+                module.CURRENT_TASK_APPROVED.reset(approved)
+            self.assertTrue(result["success"], result)
+            self.assertEqual(flags(), [("suspend_app", True, True)])
+        finally:
+            module.CURRENT_TASK_BINDING.reset(token)
+
     async def test_policy_disable_for_a_protected_package_creates_no_proposal(self):
         self.config["app_aliases_json"] = json.dumps({"设置": "com.android.settings"})
         event = self.event()
         result = json.loads(await self.plugin.phone_app_policy(event, action="disable", package="com.android.settings"))
         self.assertFalse(result["success"], result)
-        self.assertFalse(result["success"], result)
         self.assertNotIn("approval_id", result)
         self.assertEqual(self.plugin._task_runs.approvals(), [])
+
+    # ---------- odd arguments from the model
+
+    INFINITE = (float("inf"), float("nan"))
+
+    async def test_a_non_finite_number_never_crashes_a_tool(self):
+        """A model may send inf or nan where a count was asked for.
+
+        int(inf) raises OverflowError, which these tools did not catch, so
+        the whole tool call failed instead of answering.
+        """
+        self.config.update(enable_health_tools=True, enable_usage_tool=True,
+                           enable_location_tool=True, enable_reminder_tools=True)
+        for value in self.INFINITE:
+            with self.subTest(value=value):
+                for name, kwargs in (
+                    ("phone_health", {"days": value}),
+                    ("phone_usage", {"days": value}),
+                    ("phone_app_policy", {"action": "enable", "package": "抖音", "minutes": value}),
+                ):
+                    with self.subTest(tool=name):
+                        reply = json.loads(await getattr(self.plugin, name)(self.event(), **kwargs))
+                        self.assertFalse(reply["success"], reply)
+                        self.assertIn("error", reply)
+                # These two fall back to their default instead of refusing.
+                with patch.object(self.plugin.device_app, "execute", return_value={
+                        "success": True, "output": {"latitude": 31.2, "longitude": 121.5}}) as phone:
+                    self.assertTrue(json.loads(await self.plugin.phone_location(
+                        self.event(), timeout_seconds=value))["success"])
+                    self.assertEqual(phone.call_args.args[1], {"high_accuracy": False, "include_address": False,
+                                                               "timeout_seconds": 10})
+                reminder = json.loads(await self.plugin.phone_reminder(
+                    self.event(), action="add", text="test", minutes=value))
+                self.assertTrue(reminder["success"], reminder)
+                self.assertEqual(reminder["minutes"], 30)
+
+    async def test_a_bedtime_given_as_a_number_does_not_crash(self):
+        """The model passed the hour as a number instead of HH:MM."""
+        self.config["enable_policy_tools"] = True
+        reply = json.loads(await self.plugin.phone_bedtime(self.event(), action="set", time_text=30))
+        self.assertFalse(reply["success"], reply)
+        self.assertIn("no bedtime found", reply["error"])
+
+    async def test_a_huge_number_is_brought_into_range_instead_of_crashing(self):
+        self.config.update(enable_health_tools=True, enable_policy_tools=True)
+        # No health database is configured here, so the answer is a plain
+        # "not configured" error rather than a crash.
+        reply = json.loads(await self.plugin.phone_health(self.event(), days=10 ** 400))
+        self.assertFalse(reply["success"], reply)
+        self.assertIn("not configured", reply["error"])
+        reply = json.loads(await self.plugin.phone_app_policy(
+            self.event(), action="disable", package="抖音", minutes=10 ** 400))
+        self.assertTrue(reply["awaiting_approval"], reply)
+
+    # ---------- suspending the whole guard list
+
+    async def test_suspending_the_video_apps_is_one_approvable_proposal(self):
+        """The tool description used to point at suspend_video_apps, which
+        could neither run nor be approved."""
+        self.config["sleep_guard_packages"] = f"{VIDEO},com.example.other"
+        reply = json.loads(await self.plugin.phone_action(self.event(), action="suspend_video_apps"))
+        self.assertTrue(reply["awaiting_approval"], reply)
+        self.assertEqual(self.writes(), [], "nothing is suspended before approval")
+        self.assertEqual(reply["packages"], sorted([VIDEO, "com.example.other"]))
+        approval = self.plugin._task_runs.approval(reply["approval_id"])
+        run = self.plugin._task_runs.run(approval.run_id)
+        self.assertEqual(sorted(step.args["package"] for step in run.steps if step.action == "suspend_app"),
+                         sorted([VIDEO, "com.example.other"]))
+
+    async def test_restoring_the_video_apps_lifts_every_hold(self):
+        """An explicit request to restore all of them outranks night guard."""
+        self.config["sleep_guard_packages"] = VIDEO
+        suspended = self.fake_phone()
+        await self.plugin._execute_app_policy(VIDEO, "disable", source="night_guard")
+        await self.plugin._execute_app_policy(VIDEO, "disable", source="bedtime")
+        self.plugin._bedtime["owner"] = {"status": "enforced", "packages": [VIDEO]}
+        with patch.object(self.plugin, "_apply_app_policy", wraps=self.plugin._apply_app_policy) as apply:
+            reply = json.loads(await self.plugin.phone_action(self.event(), action="unsuspend_video_apps"))
+        apply.assert_awaited_once()
+        self.assertFalse(self.plugin._bedtime_public("owner"))
+        self.assertTrue(reply["success"], reply)
+        self.assertEqual(reply["restored"], [VIDEO])
+        self.assertEqual(suspended, set())
+        self.assertEqual(self.plugin._policy_leases, {})
+
+    async def test_restoring_the_video_apps_reports_what_stayed_suspended(self):
+        self.config["sleep_guard_packages"] = VIDEO
+        self.fake_phone()
+        with patch.object(self.plugin, "_apply_app_policy", new=AsyncMock(
+                return_value={"success": False, "error": "phone offline"})):
+            reply = json.loads(await self.plugin.phone_action(self.event(), action="unsuspend_video_apps"))
+        self.assertFalse(reply["success"], reply)
+        self.assertEqual(reply["failed"], [VIDEO])
+        self.assertEqual(reply["restored"], [])
+
+    # ---------- the tool descriptions match what the tools do
+
+    async def test_descriptions_do_not_promise_direct_suspension(self):
+        """A model that follows the description must get what it describes."""
+        action_doc = self.plugin.phone_action.__doc__
+        self.assertNotIn("you do not need to keep asking permission", action_doc)
+        self.assertIn("awaiting_approval=true", action_doc)
+        self.assertNotIn("回到桌面", self.plugin.phone_task_propose.__doc__,
+                         "the Personal phone cannot go home any more")
+
+    # ---------- an approved suspension is tracked like every other one
+
+    def fake_phone(self):
+        """A phone that remembers which apps are suspended and answers status."""
+        state = self.suspended = set()
+
+        async def apply(package, action, **_kwargs):
+            if action == "disable":
+                state.add(package)
+            else:
+                state.discard(package)
+            return {"success": True, "verified": True, "package": package, "action": action}
+
+        async def quick_status(*_args, **_kwargs):
+            return {"success": True, "output": {
+                "foreground_package": "com.example.launcher" if not state else sorted(state)[0],
+                "shizuku_ready": True, "screen_interactive": True, "reported_at": time.time()}}
+
+        for patcher in (patch.object(self.plugin, "_apply_app_policy", new=apply),
+                        patch.object(self.plugin, "_task_observe_live", new=quick_status)):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        return state
+
+    async def approve_from_chat(self, minutes=30):
+        result = json.loads(await self.plugin.phone_app_policy(
+            self.event(), action="disable", package="抖音", minutes=minutes))
+        self.assertTrue(result["awaiting_approval"], result)
+        return await self.plugin._chat_task_decision("owner", "批准")
+
+    async def say_in_private(self, text):
+        event = self.event()
+        event.get_messages = lambda: [type("Reply", (), {"text": text})()]
+        await self.plugin.on_private_message(event)
+
+    async def test_an_approved_suspension_is_tracked_and_released_by_the_release_words(self):
+        """A chat-approved suspension used to skip the lease bookkeeping.
+
+        Its duration was ignored and "解除限制" could not lift it.
+        """
+        self.config["enable_task_execute"] = False
+        suspended = self.fake_phone()
+        self.assertIn("照做了", await self.approve_from_chat())
+        self.assertEqual(suspended, {VIDEO})
+        self.assertIn(module.CHAT_APPROVAL_SOURCE, self.plugin._policy_leases.get(VIDEO, {}),
+                      "the suspension has an owner")
+        self.assertIn(VIDEO, self.plugin._guard_suspended)
+        await self.say_in_private("解除限制")
+        self.assertEqual(suspended, set())
+        self.assertEqual(self.plugin._policy_leases, {})
+
+    async def test_an_approved_temporary_suspension_schedules_its_restore(self):
+        self.config["enable_task_execute"] = False
+        self.fake_phone()
+        self.assertIn("照做了", await self.approve_from_chat(minutes=30))
+        lease = self.plugin._policy_leases[VIDEO][module.CHAT_APPROVAL_SOURCE]
+        self.assertIsNotNone(lease.until, "30 minutes must schedule one restore")
+        self.assertIsNotNone(lease.task)
+
+    async def test_the_night_guard_cannot_lift_an_approved_suspension(self):
+        self.config["enable_task_execute"] = False
+        suspended = self.fake_phone()
+        await self.plugin._execute_app_policy(VIDEO, "disable", source="night_guard")
+        self.assertIn("照做了", await self.approve_from_chat())
+        result = await self.plugin._execute_app_policy(VIDEO, "enable", source="night_guard")
+        self.assertEqual(result["mode"], "still_suspended")
+        self.assertEqual(suspended, {VIDEO}, "the user's own suspension is still in force")
+
+    async def test_releasing_an_approved_suspension_leaves_the_night_guard_one_alone(self):
+        self.config["enable_task_execute"] = False
+        suspended = self.fake_phone()
+        await self.plugin._execute_app_policy(VIDEO, "disable", source="night_guard")
+        self.assertIn("照做了", await self.approve_from_chat())
+        await self.say_in_private("解除限制")
+        self.assertEqual(suspended, {VIDEO}, "the guard's suspension is still in force")
+        self.assertEqual(sorted(self.plugin._policy_leases[VIDEO]), ["night_guard"])
+
+    # ---------- confirming a suspension from a group chat
+
+    def group_event(self, text):
+        return types.SimpleNamespace(unified_msg_origin="qq:GroupMessage:10086",
+                                     get_sender_id=lambda: "owner", send=AsyncMock(),
+                                     get_messages=lambda: [types.SimpleNamespace(text=text)])
+
+    async def group_code(self):
+        """Propose a suspension in a group and return the code sent to private chat."""
+        self.config["enable_task_execute"] = True
+        sent = self.group_event("暂停抖音")
+        with patch.object(module.secrets, "randbelow", return_value=246810):
+            reply = json.loads(await self.plugin.phone_app_policy(sent, action="disable", package="抖音"))
+        await asyncio.sleep(0)  # the code is sent by a task that this call only starts
+        self.assertEqual(sent.send.await_count, 0, "nothing is said in the group")
+        return "246810", reply["approval_id"]
+
+    async def test_a_group_code_approves_a_suspension_without_the_task_switch(self):
+        """The code is issued for a suspension whatever the switch says.
+
+        The group handler used to return early with the switch off, so the
+        right code was silently ignored.
+        """
+        code, approval_id = await self.group_code()
+        self.config["enable_task_execute"] = False
+        self.calls.clear()
+        sent = self.group_event(code)
+        await self.plugin.on_group_message(sent)
+        self.assertEqual(self.plugin._task_runs.approval(approval_id).status, "approved")
+        self.assertEqual(self.writes(), [("personal-1", "suspend_app")])
+        sent.send.assert_awaited_once()
+
+    async def test_a_wrong_code_does_not_consume_the_right_one(self):
+        """Any six-digit message used to erase the pending confirmation."""
+        code, approval_id = await self.group_code()
+        sent = self.group_event("111111")
+        await self.plugin.on_group_message(sent)
+        self.assertEqual(self.plugin._task_runs.approval(approval_id).status, "pending")
+        sent.send.assert_awaited_once()
+        await self.plugin.on_group_message(self.group_event(code))
+        self.assertEqual(self.plugin._task_runs.approval(approval_id).status, "approved")
+
+    async def test_a_used_or_expired_code_stops_working(self):
+        """A code is accepted once; afterwards it is dropped like an expired one."""
+        code, approval_id = await self.group_code()
+        await self.plugin.on_group_message(self.group_event(code))
+        self.assertEqual(self.plugin._task_runs.approval(approval_id).status, "approved")
+        self.calls.clear()
+        await self.plugin.on_group_message(self.group_event(code))
+        self.assertEqual(self.writes(), [], "the same code must not suspend anything twice")
+
+        code, approval_id = await self.group_code()
+        store = self.plugin.__dict__["_group_codes"]
+        store[next(iter(store))]["expires"] = time.time() - 1
+        sent = self.group_event(code)
+        await self.plugin.on_group_message(sent)
+        self.assertEqual(self.plugin._task_runs.approval(approval_id).status, "pending")
+        self.assertEqual(len(self.plugin.__dict__["_group_codes"]), 0, "an expired code is dropped")
+        self.assertEqual(sent.send.await_count, 0, "an expired code is ignored silently")
 
 
 if __name__ == "__main__":

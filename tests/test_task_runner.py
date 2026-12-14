@@ -258,8 +258,37 @@ class PlannerTests(unittest.TestCase):
 
     def test_custom_alias_overrides_defaults(self):
         planner = module.TaskPlanner({"某视频": "com.demo.video"})
-        steps = planner.plan("把某视频关掉")
+        steps = planner.plan("把某视频暂停")
         self.assertEqual(steps[-1].args["package"], "com.demo.video")
+
+    def test_the_longest_matching_app_name_wins(self):
+        # "抖音极速版" names a different app from "抖音"; the shorter built-in
+        # hint used to win because it was checked first.
+        planner = module.TaskPlanner({"抖音极速版": "com.ss.android.ugc.aweme.lite",
+                                      "微信读书": "com.tencent.weread"})
+        self.assertEqual(planner.resolve("暂停抖音极速版"), "com.ss.android.ugc.aweme.lite")
+        self.assertEqual(planner.resolve("暂停抖音"), "com.ss.android.ugc.aweme")
+        self.assertEqual(planner.resolve("暂停微信读书"), "com.tencent.weread")
+        self.assertEqual(planner.resolve("暂停微信"), "")
+        steps = planner.plan("暂停抖音极速版")
+        self.assertEqual((steps[-1].action, steps[-1].args["package"]),
+                         ("suspend_app", "com.ss.android.ugc.aweme.lite"))
+
+    def test_a_negated_request_plans_no_action(self):
+        planner = module.TaskPlanner()
+        for goal in ("不要暂停抖音", "别暂停抖音", "先不用限制快手", "如果不能暂停抖音就算了"):
+            with self.subTest(goal=goal):
+                self.assertEqual([step.action for step in planner.plan(goal)], ["observe"])
+
+    def test_closing_an_app_is_not_suspending_it(self):
+        # Closing and suspending are different operations; the rule planner
+        # does not guess that one means the other.
+        self.assertEqual([step.action for step in module.TaskPlanner().plan("把某视频关掉")], ["observe"])
+
+    def test_a_restore_request_maps_to_restore(self):
+        steps = module.TaskPlanner().plan("把B站恢复")
+        self.assertEqual([step.action for step in steps], ["observe", "unsuspend_app"])
+        self.assertEqual(steps[-1].args["package"], "tv.danmaku.bili")
 
     def test_screenshot_goal_adds_readonly_step(self):
         steps = module.TaskPlanner().plan("截个图看看")

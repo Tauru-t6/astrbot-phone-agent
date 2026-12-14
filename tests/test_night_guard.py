@@ -106,6 +106,9 @@ class _GuardFixture(unittest.IsolatedAsyncioTestCase):
         context = types.SimpleNamespace(send_message=self.send_message)
         context.register_web_api = lambda *args, **kwargs: None
         self.plugin = module.PhoneAgentPlugin(context, self.config)
+        # A phone is registered unless a test says otherwise: an unregistered
+        # backend cannot be probed.
+        self.plugin.device_app.register({"device_id": "phone-night", "base_url": "http://127.0.0.1:8260"})
         # The background loop is covered by tick-level tests; keep it quiet.
         task = self.plugin._night_guard_task
         self.plugin._night_guard_task = None
@@ -244,6 +247,45 @@ class NightGuardTests(_GuardFixture):
         self.assertEqual(state["owned_suspended"], [])
         self.assertTrue(any(r["operation"] == "night_guard_dry_run_suspend_skipped"
                             for r in self.audit_operations()))
+
+    async def test_dry_run_keeps_the_quiet_time_between_reminders(self):
+        # Reminder-only mode used to clear warning_sent_at after every grace
+        # period, so the same app was reported again about 25 minutes later.
+        self.config["night_guard_dry_run"] = True
+        state = self.user_state()
+        with patch.object(self.plugin, "_night_guard_observe", new=self.heartbeats(*[VIDEO] * 20)), \
+                patch.object(self.plugin, "_execute_app_policy", new=AsyncMock()) as execute:
+            await self.tick()
+            await self.tick()
+            self.assertEqual(self.send_message.await_count, 1)
+            warned_at = state["warning_sent_at"]
+            state["warning_deadline"] = time.time() - 1
+            await self.tick()
+            await self.tick()
+            for _ in range(4):
+                await self.tick()
+            self.assertEqual(self.send_message.await_count, 1)
+            self.assertEqual(state["warning_sent_at"], warned_at)
+            # Once the quiet time has passed the reminder may come again.
+            state["warning_sent_at"] = time.time() - 3601
+            await self.tick()
+            await self.tick()
+            self.assertEqual(self.send_message.await_count, 2)
+        execute.assert_not_awaited()
+
+    async def test_an_unregistered_phone_is_neither_probed_nor_logged_every_tick(self):
+        # With no phone registered the guard used to queue a Relay task and
+        # write an audit line every five minutes, all night.
+        self.plugin.device_app.unbind()
+        state = self.user_state()
+        with patch.object(self.plugin.device_app, "execute") as execute:
+            await self.tick()
+            await self.tick()
+        execute.assert_not_called()
+        self.assertIn("not registered", state["last_error"])
+        skipped = [r for r in self.audit_operations()
+                   if r["operation"] == "night_guard_observation_skipped"]
+        self.assertEqual(len(skipped), 1)
 
     async def test_consecutive_hits_and_package_change_resets_count(self):
         state = self.user_state()

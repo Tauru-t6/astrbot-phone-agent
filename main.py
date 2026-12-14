@@ -15,8 +15,6 @@ import sqlite3
 import tempfile
 import time
 import xml.etree.ElementTree as ET
-import urllib.error
-import urllib.request
 import uuid
 from datetime import date, datetime, time as dt_time, timedelta
 from pathlib import Path
@@ -25,7 +23,7 @@ from typing import Any
 from astrbot.api import AstrBotConfig, logger
 from astrbot.api.event import AstrMessageEvent, MessageChain, filter
 from astrbot.api.star import Star
-from quart import jsonify, request, g
+from quart import jsonify, request, g, has_request_context
 from .model_planning import plan_goal, simple_fallback_goal
 from .health_connect import HealthConnectStore
 from .location_bridge import normalize_location, map_capabilities, map_handoff
@@ -37,10 +35,8 @@ from .ui_task import UiTaskError, UiTaskRunner, compact_model_context
 
 try:
     from .storage import read_jsonl_tail, write_json_atomic
-    from .http_transport import open_http
 except ImportError:  # pragma: no cover - direct-module test harness
     from storage import read_jsonl_tail, write_json_atomic
-    from http_transport import open_http
 
 try:
     from .device_app import (
@@ -66,6 +62,7 @@ except ImportError:  # pragma: no cover - direct-module test harness
 try:
     from .task_runner import (
         APPROVAL_PENDING,
+        CURRENT_TASK_APPROVED,
         CURRENT_TASK_BINDING,
         ApprovalRequest,
         GRANT_SOURCE_APPROVAL,
@@ -83,6 +80,7 @@ try:
 except ImportError:  # pragma: no cover - direct-module test harness
     from task_runner import (
         APPROVAL_PENDING,
+        CURRENT_TASK_APPROVED,
         CURRENT_TASK_BINDING,
         ApprovalRequest,
         GRANT_SOURCE_APPROVAL,
@@ -102,6 +100,11 @@ try:
     from .care_scheduler import CareSchedulerMixin
 except ImportError:  # pragma: no cover - direct-module test harness
     from care_scheduler import CareSchedulerMixin
+
+try:
+    from .bedtime import BedtimeMixin, STATUS_ENFORCED as BEDTIME_ENFORCED
+except ImportError:  # pragma: no cover - direct-module test harness
+    from bedtime import BedtimeMixin, STATUS_ENFORCED as BEDTIME_ENFORCED
 
 try:  # pragma: no cover - the test harness stubs only astrbot.api.event
     from astrbot.api.message_components import Image as _ImageComponent
@@ -152,12 +155,21 @@ NG_PHASES = {NG_PHASE_WATCHING, NG_PHASE_WARNED, NG_PHASE_ENFORCED, NG_PHASE_REL
 NG_DEFAULT_PACKAGES = "哔哩哔哩,快手极速版,优酷,抖音,抖音极速版"
 NG_WINDOW_RE = re.compile(r"^([01]?\d|2[0-3]):([0-5]\d)$")
 
+# Heartbeats and skipped observations append to the audit log all night. The
+# live file is rolled over at this size; one previous generation is kept.
+AUDIT_MAX_BYTES = 16 * 1024 * 1024
+# A heartbeat is worth an audit line only when one of these changed.
+HEARTBEAT_AUDIT_KEYS = ("foreground_package", "screen_interactive", "shizuku_ready", "app_version")
+
 # P1-A: a policy lease is one source's claim on a suspended package. Each lease
 # owns its own deadline and its own timer, so releasing one source (a manual
 # stop, the night guard's window ending) never cancels another source's
 # countdown. Leases persist as {"version": 2, "packages": {pkg: {source: {...}}}}.
 POLICY_STATE_VERSION = 2
 POLICY_LEGACY_SOURCE = "manual"
+# A suspension or restore the user approved in chat or in the App. Like every
+# lease it is released only by its own source.
+CHAT_APPROVAL_SOURCE = "chat_approval"
 
 
 class _PolicyLease:
@@ -257,7 +269,7 @@ def _web_feature_gate(feature: str, handler):
     return guarded
 
 
-class PhoneAgentPlugin(RoutinesMixin, PairingMixin, CareSchedulerMixin, Star):
+class PhoneAgentPlugin(RoutinesMixin, PairingMixin, CareSchedulerMixin, BedtimeMixin, Star):
     def __init__(self, context: Any, config: AstrBotConfig):
         super().__init__(context)
         self.config = config
@@ -315,6 +327,8 @@ class PhoneAgentPlugin(RoutinesMixin, PairingMixin, CareSchedulerMixin, Star):
         )
         self._load_reminders()
         self._load_notifications()
+        self._bedtime_load()
+        self._bedtime_start_loaded()
         self._night_guard_task: asyncio.Task[Any] | None = None
         self._night_guard_states: dict[str, dict[str, Any]] = {}
         self._night_guard_lock = asyncio.Lock()
@@ -349,6 +363,7 @@ class PhoneAgentPlugin(RoutinesMixin, PairingMixin, CareSchedulerMixin, Star):
 
     async def terminate(self) -> None:
         self._terminating = True
+        self._bedtime_terminate()
         await self._stop_routines()
         await self._stop_pairing()
         ui_handles = list(self._ui_handles.values())
@@ -627,6 +642,10 @@ class PhoneAgentPlugin(RoutinesMixin, PairingMixin, CareSchedulerMixin, Star):
 
     @staticmethod
     def _web_write_allowed() -> bool:
+        # The Origin check only means something inside a dashboard request. A
+        # chat handler decides a run too and runs outside any request.
+        if not has_request_context():
+            return True
         origin = str(request.headers.get("Origin") or "").strip()
         if not origin:
             return True
@@ -774,11 +793,14 @@ class PhoneAgentPlugin(RoutinesMixin, PairingMixin, CareSchedulerMixin, Star):
         if not isinstance(payload, dict):
             return jsonify({"success": False, "error": "JSON object required"}), 400
         result = self._devices.register(payload)
-        self._audit(
-            "device_register",
-            device_id=_text(payload.get("device_id"), 64),
-            success=bool(result.get("success")),
-        )
+        # The App re-announces itself every minute: a repeated registration is
+        # logged only when it changes something or fails.
+        if not result.get("success") or result.get("rebind"):
+            self._audit(
+                "device_register",
+                device_id=_text(payload.get("device_id"), 64),
+                success=bool(result.get("success")),
+            )
         return jsonify(result), 200 if result.get("success") else 400
 
     async def _web_device_status(self):
@@ -837,13 +859,18 @@ class PhoneAgentPlugin(RoutinesMixin, PairingMixin, CareSchedulerMixin, Star):
             "reported_at": payload.get("reported_at"),
         }
         status["device_id"] = device_id
+        before = backend.last_status()
         backend.record_device_status(status)
-        self._audit(
-            "device_status_received",
-            device_id=device_id,
-            foreground_package=foreground or "",
-            screen_interactive=status["screen_interactive"],
-        )
+        after = backend.last_status()
+        # An unchanged heartbeat is not an action. Logging one every minute
+        # buried the real audit under thousands of identical lines.
+        if after is not None and any(after.get(key) != (before or {}).get(key) for key in HEARTBEAT_AUDIT_KEYS):
+            self._audit(
+                "device_status_received",
+                device_id=device_id,
+                foreground_package=foreground or "",
+                screen_interactive=status["screen_interactive"],
+            )
         return jsonify({"success": True, "received": True})
 
     async def _web_device_command(self):
@@ -940,6 +967,28 @@ class PhoneAgentPlugin(RoutinesMixin, PairingMixin, CareSchedulerMixin, Star):
             return False, "task execution is disabled", "disabled"
         if not self._web_write_allowed():
             return False, "cross-origin write rejected", "forbidden"
+        return True, "", ""
+
+    def _decision_write_allowed(self, *runs) -> tuple[bool, str, str]:
+        """May the caller decide the given runs right now?
+
+        A proposal that only suspends or restores apps was allowed to be made
+        with the task switch off (see _task_act), so deciding it must be
+        allowed too: the App would otherwise show buttons that always fail.
+        Anything with another write step still needs the switch.
+        """
+        if not self._enabled():
+            return False, "phone agent disabled", "disabled"
+        if not self._web_write_allowed():
+            return False, "cross-origin write rejected", "forbidden"
+        policy_only = all(
+            run is not None and run.summary.get("mode") != "ui"
+            and all(step.action not in WRITE_ACTIONS or step.action in {"suspend_app", "unsuspend_app"}
+                    for step in run.steps)
+            for run in runs if run is not None
+        )
+        if not policy_only and not self._feature("task_execute"):
+            return False, "task execution is disabled", "disabled"
         return True, "", ""
 
     def _registered_device_id(self) -> str:
@@ -1583,15 +1632,27 @@ class PhoneAgentPlugin(RoutinesMixin, PairingMixin, CareSchedulerMixin, Star):
             run = await self._start_planned_task(goal, subject=subject, device_id=device_id)
         except ValueError as exc:
             return jsonify({"success": False, "error_code": "plan_unavailable", "error": str(exc)}), 422
+        # From here on the run exists. Close it on every way out that does not
+        # end in a proposal; otherwise the App lists it as running forever.
         actions = [step.action for step in run.steps if step.action in WRITE_ACTIONS]
+        blocked = "" if actions else "nothing_to_approve"
+        if not blocked:
+            blocked = self._legacy_task_blocked(run)
+        if blocked:
+            run.transition(RUN_CANCELLED, error=blocked)
+            self._task_runs.save()
+            if blocked == "nothing_to_approve":
+                return jsonify({"success": False, "error": "the goal has nothing to approve",
+                                "error_code": "nothing_to_approve"}), 409
+            return jsonify({"success": False, "error": "this goal cannot run on the Personal phone",
+                            "error_code": blocked}), 409
         packages = [step.args.get("package") for step in run.steps if step.args.get("package")]
-        if not actions:
-            return jsonify({"success": False, "error": "the goal has nothing to approve",
-                            "error_code": "nothing_to_approve"}), 409
         try:
             requested_ttl = (float(payload["ttl_seconds"])
                              if payload.get("ttl_seconds") is not None else None)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
+            run.transition(RUN_CANCELLED, error="invalid_ttl")
+            self._task_runs.save()
             return jsonify({"success": False, "error": "ttl_seconds must be a number",
                             "error_code": "invalid_ttl"}), 400
         ttl = requested_ttl if requested_ttl is not None else self._task_float(
@@ -1610,9 +1671,8 @@ class PhoneAgentPlugin(RoutinesMixin, PairingMixin, CareSchedulerMixin, Star):
 
     async def _web_app_task_approve(self):
         """Stage 4: a human approved the proposal; issue the grant and run it."""
-        allowed, error, error_code = self._task_api_write_allowed()
-        if not allowed:
-            return jsonify({"success": False, "error": error, "error_code": error_code}), 403
+        if not self._enabled() or not self._web_write_allowed():
+            return jsonify({"success": False, "error_code": "forbidden"}), 403
         payload = await request.get_json(silent=True)
         approval_id = _text((payload or {}).get("approval_id"), 64) if isinstance(payload, dict) else ""
         approval = self._task_runs.approval(approval_id) if approval_id else None
@@ -1628,6 +1688,18 @@ class PhoneAgentPlugin(RoutinesMixin, PairingMixin, CareSchedulerMixin, Star):
         if run is None:
             return jsonify({"success": False, "error": "run not found",
                             "error_code": "not_found"}), 404
+        allowed, error, error_code = self._decision_write_allowed(run)
+        if not allowed:
+            return jsonify({"success": False, "error": error, "error_code": error_code}), 403
+        if run.status != RUN_WAITING_APPROVAL:
+            return jsonify({"success": False, "error": "this task is no longer waiting for a decision",
+                            "error_code": "run_not_waiting"}), 409
+        # Consent given earlier does not outlive the user's authorization.
+        if run.subject not in self._allowed_users():
+            approval.decide(False, reason="authorization_changed")
+            run.transition(RUN_CANCELLED, error="authorization_changed")
+            self._task_runs.save()
+            return jsonify({"success": False, "error_code": "authorization_changed"}), 403
         if run.summary.get("mode") == "ui":
             response, status = await self._launch_ui_task(run, approval)
             return jsonify(response), status
@@ -1649,9 +1721,12 @@ class PhoneAgentPlugin(RoutinesMixin, PairingMixin, CareSchedulerMixin, Star):
                             "error_code": "device_changed",
                             "approval": approval.to_dict()}), 409
         if not proposed_device:
+            # Made while no phone was registered: it belongs to the phone that
+            # is registered now, and to that phone's role as it is now.
             run.device_id = current_device
             approval.device_id = current_device
             run.summary["device_generation"] = self.device_app.binding()[1]
+            run.summary["device_role_revision"] = self._devices.revision(current_device)
         blocked = self._legacy_task_blocked(run)
         if blocked:
             approval.decide(False, reason=blocked)
@@ -1681,15 +1756,17 @@ class PhoneAgentPlugin(RoutinesMixin, PairingMixin, CareSchedulerMixin, Star):
         return jsonify({"success": True, "run": run.to_dict(), "approval": approval.to_dict()}), 200
 
     async def _web_app_task_reject(self):
-        allowed, error, error_code = self._task_api_write_allowed()
-        if not allowed:
-            return jsonify({"success": False, "error": error, "error_code": error_code}), 403
+        if not self._enabled() or not self._web_write_allowed():
+            return jsonify({"success": False, "error_code": "forbidden"}), 403
         payload = await request.get_json(silent=True)
         approval_id = _text((payload or {}).get("approval_id"), 64) if isinstance(payload, dict) else ""
         approval = self._task_runs.approval(approval_id) if approval_id else None
         if approval is None:
             return jsonify({"success": False, "error": "approval not found",
                             "error_code": "not_found"}), 404
+        allowed, error, error_code = self._decision_write_allowed(self._task_runs.run(approval.run_id))
+        if not allowed:
+            return jsonify({"success": False, "error": error, "error_code": error_code}), 403
         reason = _text((payload or {}).get("reason"), 160) or "rejected"
         if not approval.decide(False, reason=reason):
             return jsonify({"success": False, "error": "approval is no longer pending",
@@ -1751,12 +1828,13 @@ class PhoneAgentPlugin(RoutinesMixin, PairingMixin, CareSchedulerMixin, Star):
         return jsonify({"success": True, "run": run.to_dict()}), 200
 
     async def _web_app_task_cancel(self):
+        # Stopping a task never needs a feature switch: it only ends work.
+        if not self._web_write_allowed():
+            return jsonify({"success": False, "error_code": "forbidden"}), 403
         payload = await request.get_json(silent=True)
         run_id = _text(payload.get("run_id"), 64) if isinstance(payload, dict) else ""
         ui_run = self._task_runs.run(run_id) if run_id else None
         if ui_run is not None and ui_run.summary.get("mode") == "ui":
-            if not self._web_write_allowed():
-                return jsonify({"success": False, "error_code": "forbidden"}), 403
             ui_run.cancel_requested = True
             for item in self._task_runs.approvals(limit=50):
                 if item.get("run_id") == run_id:
@@ -1767,14 +1845,21 @@ class PhoneAgentPlugin(RoutinesMixin, PairingMixin, CareSchedulerMixin, Star):
             elif ui_run.status not in {"done", "failed", "cancelled"}: ui_run.transition("cancelled", error="cancelled")
             self._task_runs.save()
             return jsonify({"success": True, "run": ui_run.to_dict()})
-        allowed, error, error_code = self._task_api_write_allowed()
-        if not allowed:
+        run = self._task_runs.run(run_id) if run_id else None
+        allowed, error, error_code = self._decision_write_allowed(run)
+        if not allowed and self._enabled():
             return jsonify({"success": False, "error": error, "error_code": error_code}), 403
-        payload = await request.get_json(silent=True)
-        run_id = _text((payload or {}).get("run_id"), 64) if isinstance(payload, dict) else ""
         run = self._task_executor.cancel(run_id) if run_id else None
         if run is None:
             return jsonify({"success": False, "error": "run not found", "error_code": "not_found"}), 404
+        # A run that is stopped while it still waits for a decision must stop
+        # asking: otherwise the App keeps showing a card whose buttons fail.
+        for item in self._task_runs.approvals(limit=50):
+            if item.get("run_id") == run_id:
+                pending = self._task_runs.approval(item["approval_id"])
+                if pending and pending.pending():
+                    pending.decide(False, reason="cancelled")
+        self._task_runs.save()
         return jsonify({"success": True, "run": run.to_dict()}), 200
 
     async def _web_app_grant_create(self):
@@ -1972,8 +2057,14 @@ class PhoneAgentPlugin(RoutinesMixin, PairingMixin, CareSchedulerMixin, Star):
         try:
             path = Path(self._audit_path())
             path.parent.mkdir(parents=True, exist_ok=True)
-            with path.open("a", encoding="utf-8") as handle:
+            descriptor = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+            with os.fdopen(descriptor, "a", encoding="utf-8") as handle:
                 handle.write(json.dumps(record, ensure_ascii=False) + "\n")
+                size = handle.tell()
+            if size > AUDIT_MAX_BYTES:
+                os.replace(path, path.with_name(path.name + ".1"))
+                # Readers always find the live file, even between two records.
+                path.touch(mode=0o600, exist_ok=True)
         except Exception as exc:
             logger.debug("phone agent audit write failed: %s", exc)
 
@@ -2086,11 +2177,7 @@ class PhoneAgentPlugin(RoutinesMixin, PairingMixin, CareSchedulerMixin, Star):
         return str(self._plugin_data_path("night_guard_state_path", "phone_agent_night_guard.json"))
 
     def _save_night_guard_state(self) -> None:
-        # B07: atomic write (temp + fsync + os.replace) matching the pattern
-        # used by _save_reminders and device_app._save_timeline. A crash
-        # between truncation and write must not produce a corrupt state file.
         path = Path(self._night_guard_state_path())
-        path.parent.mkdir(parents=True, exist_ok=True)
         users = {}
         for user_id, state in self._night_guard_states.items():
             users[user_id] = {
@@ -2103,18 +2190,10 @@ class PhoneAgentPlugin(RoutinesMixin, PairingMixin, CareSchedulerMixin, Star):
                     "warned_date", "last_error",
                 )
             }
-        temporary = path.with_name(path.name + "." + uuid.uuid4().hex + ".tmp")
         try:
-            with temporary.open("w", encoding="utf-8") as handle:
-                json.dump({"version": 1, "users": users}, handle,
-                          ensure_ascii=False, indent=2, allow_nan=False)
-                handle.flush()
-                os.fsync(handle.fileno())
-            os.replace(temporary, path)
+            write_json_atomic(path, {"version": 1, "users": users})
         except Exception as exc:
             logger.warning("phone agent night guard state save failed: %s", exc)
-        finally:
-            temporary.unlink(missing_ok=True)
 
     def _load_night_guard_state(self) -> None:
         try:
@@ -2243,6 +2322,9 @@ class PhoneAgentPlugin(RoutinesMixin, PairingMixin, CareSchedulerMixin, Star):
         # No heartbeat yet, stale, or forced post-deadline probe: probe the phone once.
         if self._control_backend() != "app":
             return {"fresh": False, "error": "night guard requires control_backend=app"}
+        if not self.device_app.binding()[0]:
+            # No phone has registered, so there is nothing to probe.
+            return {"fresh": False, "error": "phone app has not registered"}
         try:
             result = await asyncio.wait_for(
                 asyncio.to_thread(self.device_app.execute, "status", {}),
@@ -2414,11 +2496,7 @@ class PhoneAgentPlugin(RoutinesMixin, PairingMixin, CareSchedulerMixin, Star):
             self._audit("night_guard_warning_skipped", user_id=user_id, reason=state["last_error"])
             return False
         grace = self._night_guard_int("night_guard_grace_minutes", 10, 1, 120)
-        app_name = package
-        for alias, mapped in self._app_aliases().items():
-            if mapped == package:
-                app_name = alias
-                break
+        app_name = self._app_labels([package])[0]
         text, source = await self._night_guard_warning_text(app_name, grace, session)
         ok, err = await self._send_proactive_message(session, text, timeout=30)
         if not ok:
@@ -2453,7 +2531,9 @@ class PhoneAgentPlugin(RoutinesMixin, PairingMixin, CareSchedulerMixin, Star):
         if self._night_guard_dry_run():
             self._audit("night_guard_dry_run_suspend_skipped", user_id=user_id, package=package)
             state["phase"] = NG_PHASE_WATCHING
-            state["warning_sent_at"] = None
+            # warning_sent_at stays: the quiet time between reminders is measured
+            # from it, so a reminder-only guard keeps the configured cooldown
+            # instead of repeating itself after every grace period.
             state["warning_deadline"] = None
             state["consecutive_hits"] = 0
             self._save_night_guard_state()
@@ -2493,11 +2573,7 @@ class PhoneAgentPlugin(RoutinesMixin, PairingMixin, CareSchedulerMixin, Star):
         )
         session = self._night_guard_session(user_id)
         if session:
-            app_name = package
-            for alias, mapped in self._app_aliases().items():
-                if mapped == package:
-                    app_name = alias
-                    break
+            app_name = self._app_labels([package])[0]
             try:
                 await asyncio.wait_for(
                     self.context.send_message(
@@ -2627,9 +2703,13 @@ class PhoneAgentPlugin(RoutinesMixin, PairingMixin, CareSchedulerMixin, Star):
 
         observation = await self._night_guard_observe()
         if not observation.get("fresh"):
-            state["last_error"] = _text(observation.get("error"), 200)
-            self._save_night_guard_state()
-            self._audit("night_guard_observation_skipped", user_id=user_id, error=state["last_error"])
+            error = _text(observation.get("error"), 200)
+            # One record per streak: a phone that is off must not add an audit
+            # line every five minutes all night.
+            if error != state.get("last_error"):
+                state["last_error"] = error
+                self._save_night_guard_state()
+                self._audit("night_guard_observation_skipped", user_id=user_id, error=error)
             return
         foreground = observation.get("foreground_package") or ""
         state["last_observed_at"] = now
@@ -2887,11 +2967,12 @@ class PhoneAgentPlugin(RoutinesMixin, PairingMixin, CareSchedulerMixin, Star):
                         and generation is not None and CURRENT_TASK_BINDING.get() == binding)
         # R03: an approved suspend/restore is a policy decision the user made
         # per request, like a night-guard suspension, not a planned multi-step
-        # task. It therefore does not depend on the multi-step task switch; the
-        # executor has already checked this step against its approved grant
-        # (action, package, device, budget) before calling here.
+        # task. It therefore does not depend on the multi-step task switch.
+        # This holds only for a run whose grant came from that approval: a
+        # manually issued grant still needs the switch, and so does a run that
+        # is executed without any grant.
         approved_policy = (action in {"suspend_app", "unsuspend_app"} and device_id is not None
-                           and CURRENT_TASK_BINDING.get() == binding)
+                           and CURRENT_TASK_BINDING.get() == binding and CURRENT_TASK_APPROVED.get() is True)
         # The plugin switch and the action allow-list always apply; only the
         # multi-step task switch is waived for an approved policy step.
         if not restore_only:
@@ -2904,11 +2985,21 @@ class PhoneAgentPlugin(RoutinesMixin, PairingMixin, CareSchedulerMixin, Star):
             if action not in self._task_allowed_actions():
                 return {"success": False, "error_code": "action_not_enabled", "error": "task action is no longer enabled"}
         if action in {"suspend_app", "unsuspend_app"}:
-            return await self._apply_app_policy(
-                _text(args.get("package"), 160),
+            package = self._resolve_package(_text(args.get("package"), 160))
+            minutes = self._int_arg(args.get("minutes"), 0, 0, 1440)
+            # The approval covers only what the card said: this one package,
+            # suspended or restored. It does not release what another feature
+            # (night guard, bedtime, sleep mode) still holds.
+            source = CHAT_APPROVAL_SOURCE if approved_policy else "task"
+            result = await self._execute_app_policy(
+                package,
                 "disable" if action == "suspend_app" else "enable",
+                minutes,
+                source=source,
                 expected_binding=binding,
+                human_approved=approved_policy,
             )
+            return {key: value for key, value in result.items() if key != "command_id"}
         return await asyncio.to_thread(self.device_app.execute, action, args, 8.0, expected_binding=binding)
 
     async def _task_observe_cached(self) -> dict[str, Any]:
@@ -2962,25 +3053,14 @@ class PhoneAgentPlugin(RoutinesMixin, PairingMixin, CareSchedulerMixin, Star):
                     for source, lease in sorted(leases.items())
                 }
             }
-        temporary = path.with_name(path.name + "." + uuid.uuid4().hex + ".tmp")
         try:
-            path.parent.mkdir(parents=True, exist_ok=True)
-            with temporary.open("w", encoding="utf-8") as handle:
-                json.dump(payload, handle, ensure_ascii=False, indent=2, allow_nan=False)
-                handle.flush()
-                os.fsync(handle.fileno())
-            os.replace(temporary, path)
+            write_json_atomic(path, payload)
             return True
         except Exception as exc:
             # Losing the file means losing the only record that an app is still
             # suspended, so this must not stay at debug level.
             logger.warning("phone agent policy state save failed: %s", exc)
             return False
-        finally:
-            try:
-                temporary.unlink(missing_ok=True)
-            except OSError:
-                pass
 
     def _load_policy_state(self) -> None:
         try:
@@ -3192,9 +3272,24 @@ class PhoneAgentPlugin(RoutinesMixin, PairingMixin, CareSchedulerMixin, Star):
     def _float_in_range(value: Any, low: float, high: float) -> float | None:
         try:
             number = float(value)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             return None
         return number if math.isfinite(number) and low <= number <= high else None
+
+    @staticmethod
+    def _int_arg(value: Any, default: int, low: int, high: int) -> int:
+        """A tool's whole-number argument, kept inside its documented range.
+
+        Models sometimes send a float, a non-finite number or text. All of
+        them fall back to the default instead of raising.
+        """
+        if isinstance(value, bool):
+            return default
+        try:
+            number = int(value)
+        except (TypeError, ValueError, OverflowError):
+            return default
+        return max(low, min(number, high))
 
     @staticmethod
     def _coerce_bool(value: Any, default: bool = False) -> bool:
@@ -3218,6 +3313,12 @@ class PhoneAgentPlugin(RoutinesMixin, PairingMixin, CareSchedulerMixin, Star):
             if value
         }
         return {item for item in packages if PACKAGE_RE.fullmatch(item) and item not in exempt}
+
+    def _app_labels(self, packages) -> list[str]:
+        """The configured alias of each package, or the package name itself."""
+        aliases = self._app_aliases()
+        return [next((alias for alias, mapped in aliases.items() if mapped == package), package)
+                for package in packages]
 
     def _manual_guard_active(self) -> bool:
         return self._manual_guard_until is not None and datetime.now() < self._manual_guard_until
@@ -3514,7 +3615,7 @@ class PhoneAgentPlugin(RoutinesMixin, PairingMixin, CareSchedulerMixin, Star):
     def _read_health_database_sync(self, days: int) -> dict[str, Any]:
         try:
             days = max(1, min(int(days or 1), 30))
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             days = 1
         end = date.today()
         start = end - timedelta(days=days - 1)
@@ -3618,91 +3719,6 @@ class PhoneAgentPlugin(RoutinesMixin, PairingMixin, CareSchedulerMixin, Star):
             logger.warning("health database read failed: %s", exc)
             return {"source": "health_db", "available": False, "fresh": False, "days": [], "error": str(exc)[:200]}
 
-    # ==================== Relay fallback (no VPN) ====================
-    # When Tailscale is down the phone cannot be reached directly. The relay
-    # queue on the public server lets the phone App pick commands up on its
-    # own schedule (deploy/relay/relay_server.py).
-
-    def _relay_url(self) -> str:
-        return _text(self.config.get("relay_base_url"), 500).rstrip("/")
-
-    def _relay_token(self) -> str:
-        return str(self.config.get("relay_token") or "").strip()
-
-    def _relay_enabled(self) -> bool:
-        return bool(self._relay_url() and self._relay_token())
-
-    @staticmethod
-    def _relay_request(url: str, token: str, method: str = "GET", payload: dict[str, Any] | None = None, timeout: float = 15.0) -> dict[str, Any]:
-        body = json.dumps(payload, ensure_ascii=False).encode("utf-8") if payload is not None else None
-        request = urllib.request.Request(
-            url,
-            data=body,
-            headers={
-                "Authorization": "Bearer " + token,
-                "Content-Type": "application/json; charset=utf-8",
-                "Accept": "application/json",
-            },
-            method=method,
-        )
-        try:
-            with open_http(request, timeout=timeout) as response:
-                data = json.loads(response.read(64 * 1024).decode("utf-8", errors="replace"))
-            return data if isinstance(data, dict) else {"success": False, "error": "relay returned invalid JSON"}
-        except urllib.error.HTTPError as exc:
-            return {"success": False, "error": f"relay HTTP {exc.code}"}
-        except (urllib.error.URLError, TimeoutError, OSError, json.JSONDecodeError) as exc:
-            return {"success": False, "error": f"relay connection failed: {str(exc)[:180]}"}
-
-    def _relay_health(self) -> dict[str, Any]:
-        if not self._relay_enabled():
-            return {"available": False, "error": "relay is not configured"}
-        result = self._relay_request(self._relay_url() + "/health", self._relay_token(), timeout=6)
-        return {"available": bool(result.get("success")), "error": result.get("error", "")}
-
-    def _relay_submit(self, task: str, timeout: float) -> dict[str, Any]:
-        """Queue a task for the phone's polling workflow and wait for its result."""
-        push = self._relay_request(
-            self._relay_url() + "/task", self._relay_token(), "POST",
-            {"message": task}, timeout=10,
-        )
-        if not push.get("success"):
-            return {"success": False, "backend": "relay", "error": push.get("error", "relay task push failed")}
-        task_id = str(push.get("task_id", ""))
-        deadline = datetime.now().timestamp() + timeout
-        while datetime.now().timestamp() < deadline:
-            await_time = 15 if datetime.now().timestamp() + 15 < deadline else max(1.0, deadline - datetime.now().timestamp())
-            time.sleep(min(await_time, 15))
-            result = self._relay_request(f"{self._relay_url()}/result/{task_id}", self._relay_token(), timeout=10)
-            payload = result.get("result") or {}
-            status = _text(payload.get("status"), 20)
-            if status == "pending" or status == "claimed" or status == "running":
-                # Only the claiming device may renew its lease. A submitter
-                # cannot impersonate that device, and must not reset its work.
-                continue
-            if status in {"unknown", "expired", "cancelled"}:
-                return {"success": False, "backend": "relay", "task_id": task_id,
-                        "error_code": "execution_unknown" if status == "unknown" else "relay_" + status,
-                        "error": "relay task " + status + "; inspect the phone before retrying"}
-            if payload.get("ai_response") is not None or payload.get("finished_at") is not None:
-                return {
-                    "success": bool(payload.get("success")),
-                    "backend": "relay",
-                    "task_id": task_id,
-                    "ai_response": _text(payload.get("ai_response"), 6000),
-                    "error": _text(payload.get("error"), 300),
-                }
-            # 404: task vanished (relay restarted); stop waiting.
-            if not result.get("success"):
-                return {"success": False, "backend": "relay", "task_id": task_id, "error": result.get("error", "relay lost the task")}
-            continue
-        return {
-            "success": False,
-            "backend": "relay",
-            "task_id": task_id,
-            "error": "queued via relay but the phone did not pick it up in time; it may still run later",
-        }
-
     @filter.llm_tool(name="phone_health")
     @_tolerate_nested_args
     @_feature_gate("phone_health")
@@ -3718,7 +3734,7 @@ class PhoneAgentPlugin(RoutinesMixin, PairingMixin, CareSchedulerMixin, Star):
             return self._group_tool_error("phone_health")
         try:
             days = max(1, min(int(days or 1), 30))
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             return json.dumps({"success": False, "error": "days must be an integer from 1 to 30"}, ensure_ascii=False)
         health = await asyncio.to_thread(self._read_health_db_sync, days)
         api = self._reality_api()
@@ -3753,7 +3769,7 @@ class PhoneAgentPlugin(RoutinesMixin, PairingMixin, CareSchedulerMixin, Star):
             return self._group_tool_error("phone_usage")
         try:
             days = max(1, min(int(days or 1), 30))
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             return json.dumps({"success": False, "error": "days must be an integer from 1 to 30"}, ensure_ascii=False)
         if self._control_backend() != "app":
             return json.dumps({"success": False, "error": "phone_usage requires control_backend=app"}, ensure_ascii=False)
@@ -3783,7 +3799,7 @@ class PhoneAgentPlugin(RoutinesMixin, PairingMixin, CareSchedulerMixin, Star):
             allowed_texts_json(string): JSON array of exact user-approved text literals the task may type, e.g. ["哆啦A梦"]. Empty for no typing.
             success_texts_json(string): JSON array of visible result texts required for completion. Must contain at least one; edit-box text alone never counts.
             completion_mode(string): search_results for actual search-result pages; visible_text for other goals.
-            max_steps(number): Action limit including opening the app, between 1 and 12, default 8.
+            max_steps(number): Action limit including opening the app, between 1 and 12, default 8. The server may cap it lower through ui_task_max_steps (default 8); a value above that cap is refused.
             result_fields_json(string): JSON array of requested observed result fields: title, author, duration, url. Include title. Empty disables extraction. Never invent links or metadata.
             result_count(number): Required result count, between 1 and 10; stops for assistance if insufficient visible evidence.
             allow_vision(boolean): Allow a screenshot/OCR fallback in the explicitly approved task. Defaults false.
@@ -3870,7 +3886,17 @@ class PhoneAgentPlugin(RoutinesMixin, PairingMixin, CareSchedulerMixin, Star):
             target = device_id or template["device_id"]
             run, approval = self._routine_propose(template_id, params, target, subject,
                 requester_device_id=self._registered_device_id(), umo=str(getattr(event, "unified_msg_origin", "") or ""))
-        except (ValueError, TypeError, RecursionError): return json.dumps({"success": False, "error_code": "invalid_template_or_parameters"})
+        except json.JSONDecodeError:
+            return json.dumps({"success": False, "error_code": "invalid_parameters",
+                               "error": "parameters_json is not valid JSON"}, ensure_ascii=False)
+        except ValueError as exc:
+            # The library names the real reason (template_not_found,
+            # task_execute_disabled, storage_unavailable, ...). Passing it on
+            # tells the model whether to retry, re-read the list or give up.
+            reason = _text(exc, 60) or "invalid_template_parameters"
+            return json.dumps({"success": False, "error_code": reason}, ensure_ascii=False)
+        except (TypeError, RecursionError):
+            return json.dumps({"success": False, "error_code": "invalid_template_parameters"})
         return json.dumps({"success": True, "awaiting_approval": True, "run_id": run.run_id,
             "approval_id": approval.approval_id, "scope": run.summary["ui_scope"]}, ensure_ascii=False)
 
@@ -3880,7 +3906,7 @@ class PhoneAgentPlugin(RoutinesMixin, PairingMixin, CareSchedulerMixin, Star):
         """Plan a bounded multi-step task on the user's Personal phone and let the user approve it. The Personal phone only performs app suspend/restore through this tool; opening apps, going home, tapping and typing run on the Bot phone through phone_ui_task. For a single app suspension or restore, prefer phone_app_policy. If the planner asks for clarification, ask the user instead of guessing or claiming success. Never claim it is done: it only takes effect after the user approves on the device or in chat.
 
         Args:
-            goal(string): What the user wants done on the phone, worded close to their own request, e.g. "回到桌面" or "把抖音暂停".
+            goal(string): What the user wants done on the phone, worded close to their own request, e.g. "把抖音暂停" or "恢复抖音".
         """
         if not self._enabled() or not self._authorized(event):
             return json.dumps({"success": False, "error": "user is not authorized"}, ensure_ascii=False)
@@ -3900,14 +3926,35 @@ class PhoneAgentPlugin(RoutinesMixin, PairingMixin, CareSchedulerMixin, Star):
             run = await self._start_planned_task(goal, subject=subject, device_id=device_id, umo=str(getattr(event, "unified_msg_origin", "") or ""))
         except ValueError as exc:
             return json.dumps({"success": False, "error_code": "plan_unavailable", "error": str(exc)}, ensure_ascii=False)
-        if not self._authorized(event) or not self._bool_config("enable_task_execute", False):
-            return json.dumps({"success": False, "error": "authorization changed during planning"})
+        # From here on the run exists. Every way out that does not end in a
+        # proposal has to close it, or the App shows it as running forever.
         actions = [step.action for step in run.steps if step.action in WRITE_ACTIONS]
-        if not actions:
+        blocked = ""
+        if not self._authorized(event) or not self._bool_config("enable_task_execute", False):
+            blocked = "authorization_changed"
+        elif not actions:
+            blocked = "nothing_to_do"
+        else:
+            blocked = self._legacy_task_blocked(run)
+        if blocked:
+            run.transition(RUN_CANCELLED, error=blocked)
+            self._task_runs.save()
+            if blocked == "authorization_changed":
+                return json.dumps({"success": False, "error": "authorization changed during planning"})
+            if blocked == "nothing_to_do":
+                return json.dumps({
+                    "success": False,
+                    "error": "this goal maps to no phone action; tell the user what you can do "
+                             "(suspend or restore an app through phone_app_policy)",
+                }, ensure_ascii=False)
+            # The Personal phone only suspends and restores apps. Offering a
+            # card that is certain to be refused at approval helps nobody.
             return json.dumps({
                 "success": False,
-                "error": "this goal maps to no phone action; tell the user what you can do "
-                         "(go home, open an app, suspend an app)",
+                "error_code": blocked,
+                "error": "the Personal phone only suspends or restores apps; remote control such as "
+                         "going home or opening an app is a UI task on the Bot phone (phone_ui_task)",
+                "next_tool": "phone_ui_task",
             }, ensure_ascii=False)
         packages = [step.args.get("package") for step in run.steps if step.args.get("package")]
         ttl = self._task_float("task_approval_ttl_seconds", 180.0, 30.0, 300.0)
@@ -3936,6 +3983,52 @@ class PhoneAgentPlugin(RoutinesMixin, PairingMixin, CareSchedulerMixin, Star):
             "expires_in_seconds": int(ttl),
         }, ensure_ascii=False)
 
+    @filter.llm_tool(name="phone_bedtime")
+    @_tolerate_nested_args
+    @_feature_gate("policy_tools")
+    async def phone_bedtime(
+        self,
+        event: AstrMessageEvent,
+        action: str = "set",
+        time_text: str = "",
+        **_kwargs: Any,
+    ) -> str:
+        """Agree on a bedtime: at that time the user is asked, and the video apps are suspended only if they then say yes.
+
+        Use this when the user says when they will sleep and wants the phone to
+        help them stop at that time, as in "我12点睡，到点帮我停抖音". Nothing is
+        suspended before the user answers the question with a yes. It is a
+        one-time agreement for the coming night, not a schedule that repeats.
+
+        Args:
+            action(string): set to make or move the agreement, cancel to drop it, status to read it. Defaults to set.
+            time_text(string): The bedtime as 24-hour HH:MM, resolved from the user's words, e.g. 00:30 for 十二点半 and 23:30 for 晚上11点半. Required for set.
+        """
+        if not self._enabled() or not self._authorized(event):
+            return json.dumps({"success": False, "error": "user is not authorized"}, ensure_ascii=False)
+        if self._group_tool_blocked(event, "phone_bedtime"):
+            return self._group_tool_error("phone_bedtime")
+        user_id = self._event_user_id(event)
+        session = _text(getattr(event, "unified_msg_origin", ""), 240)
+        action = _text(action, 20).lower()
+        if action == "status":
+            current = self._bedtime_public(user_id)
+            if not current:
+                return json.dumps({"success": True, "agreement": None, "message": "现在没有睡前约定。"}, ensure_ascii=False)
+            return json.dumps({"success": True, "agreement": current,
+                               "message": "应用处于暂停中，用户说「解除限制」后恢复。" if current["status"] == BEDTIME_ENFORCED
+                               else "到了约定时间会先询问用户。"}, ensure_ascii=False)
+        if action == "cancel":
+            return json.dumps(self._bedtime_cancel(user_id), ensure_ascii=False)
+        if action != "set":
+            return json.dumps({"success": False, "error": "action must be set, cancel or status"}, ensure_ascii=False)
+        when = self._bedtime_when(time_text, self._event_text(event))
+        if when is None or when.timestamp() - time.time() < 60:
+            return json.dumps({"success": False,
+                               "error": "no bedtime found; ask the user what time they mean, or it is already within a minute"}, ensure_ascii=False)
+        result = self._bedtime_set(user_id, session, when)
+        return json.dumps(result, ensure_ascii=False)
+
     @filter.llm_tool(name="phone_reminder")
     @_tolerate_nested_args
     @_feature_gate("phone_reminder")
@@ -3963,10 +4056,7 @@ class PhoneAgentPlugin(RoutinesMixin, PairingMixin, CareSchedulerMixin, Star):
             return self._group_tool_error("phone_reminder_list")
         owner = self._event_owner(event)
         if action in {"add", "create", "set"}:
-            try:
-                delay = max(1, min(int(minutes), 10080))
-            except (TypeError, ValueError):
-                delay = 30
+            delay = self._int_arg(minutes, 30, 1, 10080)
             text = str(text or "").strip()
             if not text or len(text) > 500:
                 return json.dumps({"success": False, "error": "reminder text must contain 1-500 characters"}, ensure_ascii=False)
@@ -4133,10 +4223,7 @@ class PhoneAgentPlugin(RoutinesMixin, PairingMixin, CareSchedulerMixin, Star):
                 "needs_confirmation": True,
                 "error": "High-accuracy location or address lookup needs explicit confirmation.",
             }, ensure_ascii=False)
-        try:
-            timeout_seconds = max(3, min(int(timeout_seconds), 30))
-        except (TypeError, ValueError):
-            timeout_seconds = 10
+        timeout_seconds = self._int_arg(timeout_seconds, 10, 3, 30)
         self._audit(
             "phone_location",
             high_accuracy=high_accuracy,
@@ -4162,11 +4249,17 @@ class PhoneAgentPlugin(RoutinesMixin, PairingMixin, CareSchedulerMixin, Star):
         """
         registration = self.device_app.registration() or {}
         # The phone may be offline right now; the proposal is still useful and
-        # the device is resolved again when the user approves it.
+        # the device is bound to the phone that is registered at approval time.
         device_id = _text(registration.get("device_id"), 64)
         subject = self._event_user_id(event) if event is not None else ""
         subject = subject or next(iter(sorted(self._allowed_users())), "")
-        packages = [args["package"]] if args.get("package") else []
+        package = self._resolve_package(args.get("package"))
+        if not PACKAGE_RE.fullmatch(package):
+            # A card that can only ever fail is worse than a plain refusal.
+            return {"success": False, "error_code": "invalid_package",
+                    "error": "name the app to suspend or restore: a configured alias or an Android package name"}
+        args = {**args, "package": package}
+        packages = [package]
         protected = [name for name in packages if self._protected_policy_error(name)]
         if protected:
             return {"success": False, "error_code": "protected_package",
@@ -4181,7 +4274,7 @@ class PhoneAgentPlugin(RoutinesMixin, PairingMixin, CareSchedulerMixin, Star):
         run = PhoneTaskRun.new(goal, subject=subject, device_id=device_id)
         run.add_step("observe", {})
         run.add_step(action, dict(args))
-        run.summary["device_role_revision"] = self._devices.revision(device_id)
+        run.summary["device_role_revision"] = self._devices.revision(device_id) if device_id else None
         ttl = self._task_float("task_approval_ttl_seconds", 180.0, 30.0, 300.0)
         approval = ApprovalRequest.create(
             run_id=run.run_id, subject=subject, device_id=device_id,
@@ -4203,6 +4296,77 @@ class PhoneAgentPlugin(RoutinesMixin, PairingMixin, CareSchedulerMixin, Star):
         """Create an approvable suspension; the phone is touched only after approval."""
         package = self._resolve_package(package)
         return self._propose_explicit_task(f"暂停 {package}", action, {"package": package}, event=event)
+
+    def _propose_guard_suspension(self, event: Any) -> dict[str, Any]:
+        """Propose suspending every app on the guard list, one step per app.
+
+        The card lists each package, so the user sees exactly what the
+        approval covers, and every suspension is owned by the chat approval
+        like a single-app one.
+        """
+        packages = sorted(
+            package for package in self._guard_packages()
+            if PACKAGE_RE.fullmatch(package) and not self._protected_policy_error(package)
+        )
+        if not packages:
+            return {"success": False, "error_code": "no_guard_packages",
+                    "error": "no video app is configured; name the app to suspend instead"}
+        registration = self.device_app.registration() or {}
+        device_id = _text(registration.get("device_id"), 64)
+        subject = self._event_user_id(event) if event is not None else ""
+        subject = subject or next(iter(sorted(self._allowed_users())), "")
+        goal = "暂停 " + "、".join(self._app_labels(packages))
+        run = PhoneTaskRun.new(goal, subject=subject, device_id=device_id)
+        run.add_step("observe", {})
+        for package in packages:
+            run.add_step("suspend_app", {"package": package})
+        run.summary["device_role_revision"] = self._devices.revision(device_id) if device_id else None
+        ttl = self._task_float("task_approval_ttl_seconds", 180.0, 30.0, 300.0)
+        approval = ApprovalRequest.create(
+            run_id=run.run_id, subject=subject, device_id=device_id,
+            actions=["suspend_app"], packages=packages, ttl_seconds=ttl,
+        )
+        run.transition(RUN_WAITING_APPROVAL)
+        self._task_runs.add_run(run)
+        self._task_runs.add_approval(approval)
+        self._task_runs.save()
+        self._audit("task_proposed", run_id=run.run_id, goal_length=len(goal), actions=["suspend_app"], source="tool")
+        payload = self._approval_payload(approval)
+        payload["goal"] = goal
+        payload["packages"] = packages
+        if event is not None and not self._is_private_session(event):
+            payload["message"] = f"已在手机上发起待批准任务：{goal}。" + self._issue_group_code(event, approval)
+        else:
+            payload["message"] = f"已在手机上发起待批准任务：{goal}。" + payload["message"]
+        return payload
+
+    async def _restore_all_claims(self) -> dict[str, list[str]]:
+        """Restore every guard app by lifting every feature's hold on it.
+
+        Called only for an explicit request to restore all video apps: the
+        user's word outranks night guard, bedtime and the chat approvals
+        alike, unlike a single-feature release.
+        """
+        restored: list[str] = []
+        failed: list[str] = []
+        for package in sorted(self._guard_packages() | set(self._guard_suspended)):
+            result: dict[str, Any] = {"success": False}
+            # Releasing one source only records that its hold is gone while
+            # another source still wants the package suspended; the last one
+            # released is the call that actually restores the app.
+            owners = sorted(self._policy_leases.get(package, {}))
+            for owner in owners:
+                result = await self._execute_app_policy(package, "enable", source=owner)
+            if not owners:
+                # Nothing held it in the records: ask the phone directly, so a
+                # suspension the plugin never learned about is lifted too.
+                result = await self._execute_app_policy(package, "enable", source="manual")
+            if result.get("success") and not self._policy_leases.get(package):
+                restored.append(package)
+            else:
+                failed.append(package)
+        self._bedtime_remove_restored(restored)
+        return {"restored": restored, "failed": failed}
 
     def _approval_payload(self, approval: ApprovalRequest) -> dict[str, Any]:
         """The tool-facing view of a pending approval (new or reused)."""
@@ -4253,7 +4417,7 @@ class PhoneAgentPlugin(RoutinesMixin, PairingMixin, CareSchedulerMixin, Star):
         package = self._resolve_package(package)
         try:
             minutes = max(0, min(int(minutes or 0), 1440))
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             return json.dumps({"success": False, "error": "minutes must be an integer from 0 to 1440"}, ensure_ascii=False)
         # R03: a suspension always becomes an approvable proposal, whatever the
         # task-execution switch says. Only the restore path stays direct: the
@@ -4309,14 +4473,12 @@ class PhoneAgentPlugin(RoutinesMixin, PairingMixin, CareSchedulerMixin, Star):
         changes should go through phone_app_policy when the conversation calls
         for a specific app decision.
 
-        Sleep scenario: late at night, when the user says or admits they are
-        watching videos and shows no intention of sleeping — with or without a
-        prior reminder — first call phone_observe to get the foreground
-        package, then suspend that video app with action=suspend_app (or
-        action=suspend_video_apps for the configured guard list). A short
-        playful warning is enough; you do not need to keep asking permission.
-        Release the apps at once with unsuspend_app / unsuspend_video_apps
-        whenever the user asks, and never suspend non-video apps.
+        Suspending an app (suspend_app, suspend_video_apps) never takes effect
+        at once: this tool returns awaiting_approval=true and the user has to
+        approve it, in chat or on the phone. Say so and do not claim the app is
+        suspended. Release the apps at once with unsuspend_app for one app or
+        unsuspend_video_apps for every configured video app whenever the user
+        asks. Never suspend non-video apps.
         """
         if not self._enabled():
             return json.dumps({"success": False, "error": "phone agent disabled"}, ensure_ascii=False)
@@ -4348,13 +4510,16 @@ class PhoneAgentPlugin(RoutinesMixin, PairingMixin, CareSchedulerMixin, Star):
             "tap", "long_press", "swipe", "scroll", "input_text",
             "key_event", "lock_screen", "wake_screen", "home", "back",
         }
-        if action in mutating_actions and not self._bool_config("allow_legacy_direct_phone_action", False):
+        legacy_adb = self._control_backend() == "adb" and self._bool_config("allow_legacy_direct_phone_action", False)
+        if action in mutating_actions and not legacy_adb:
             # R03: the two policy suspensions are the only mutating actions the
             # Personal phone performs, so they become an approvable proposal
             # right here. Every other mutating action is refused with the tool
             # that can actually do it.
             if action == "suspend_app":
                 return json.dumps(self._propose_policy_suspension(action, package, event), ensure_ascii=False)
+            if action == "suspend_video_apps":
+                return json.dumps(self._propose_guard_suspension(event), ensure_ascii=False)
             return json.dumps({
                 "success": False,
                 "error_code": "approval_required",
@@ -4386,6 +4551,18 @@ class PhoneAgentPlugin(RoutinesMixin, PairingMixin, CareSchedulerMixin, Star):
         if action == "unsuspend_app":
             result = await self._execute_app_policy(kwargs["package"], "enable")
             return json.dumps(result, ensure_ascii=False)
+        if action in {"suspend_video_apps", "unsuspend_video_apps"}:
+            # Suspending the whole guard list is a policy decision per app, so
+            # it goes through the same leases as suspending them one by one.
+            # Restoring needs no approval, exactly like unsuspend_app, and the
+            # user's explicit "restore everything" lifts every feature's hold.
+            if action == "unsuspend_video_apps":
+                outcome = await self._restore_all_claims()
+                return json.dumps({"success": not outcome["failed"], "action": action, **outcome,
+                                   "error": "some apps could not be restored" if outcome["failed"] else ""},
+                                  ensure_ascii=False)
+            return json.dumps({"success": False, "action": action, "error_code": "approval_required",
+                               "error": "suspending the video apps needs the user's approval"}, ensure_ascii=False)
         if self._control_backend() == "app":
             if action not in COMMAND_ACTIONS:
                 return json.dumps({"success": False, "backend": "app", "error_code": "unsupported_action",
@@ -4507,7 +4684,7 @@ class PhoneAgentPlugin(RoutinesMixin, PairingMixin, CareSchedulerMixin, Star):
             return self._group_tool_error("phone_notifications")
         try:
             limit = max(1, min(int(limit or 20), 100))
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             limit = 20
         wanted = _text(package, 160)
         items = [item for item in self._notifications if not wanted or item.get("package") == wanted]
@@ -4605,7 +4782,9 @@ class PhoneAgentPlugin(RoutinesMixin, PairingMixin, CareSchedulerMixin, Star):
             return json.dumps({"success": False, "error": "phone image is empty or too large"}, ensure_ascii=False)
         path = self._screenshot_dir() / f"screen_{uuid.uuid4().hex[:12]}.jpg"
         try:
-            path.write_bytes(raw)
+            descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            with os.fdopen(descriptor, "wb") as handle:
+                handle.write(raw)
         except OSError:
             return json.dumps({"success": False, "error": "could not store the screenshot"}, ensure_ascii=False)
         try:
@@ -4663,7 +4842,8 @@ class PhoneAgentPlugin(RoutinesMixin, PairingMixin, CareSchedulerMixin, Star):
         )
         return due
 
-    async def _apply_app_policy(self, package: str, action: str, *, expected_binding: tuple[str, int] | None = None) -> dict[str, Any]:
+    async def _apply_app_policy(self, package: str, action: str, *, expected_binding: tuple[str, int] | None = None,
+                                human_approved: bool = False) -> dict[str, Any]:
         package = self._resolve_package(package)
         action = _text(action, 20).lower()
         if action in {"suspend", "disable"}:
@@ -4680,7 +4860,8 @@ class PhoneAgentPlugin(RoutinesMixin, PairingMixin, CareSchedulerMixin, Star):
         if self._control_backend() == "app":
             action_name = "suspend_app" if normalized == "disable" else "unsuspend_app"
             binding = expected_binding if expected_binding is not None else self.device_app.binding()
-            result = await asyncio.to_thread(self.device_app.execute, action_name, {"package": package}, expected_binding=binding)
+            result = await asyncio.to_thread(self.device_app.execute, action_name, {"package": package}, expected_binding=binding,
+                                             human_approved=human_approved)
             # B07: parse the device's own output for package and state rather
             # than treating success==verified. The app's verifiedState() returns
             # {"package":"...","state":"suspended|unsuspended","verified":true};
@@ -4732,7 +4913,9 @@ class PhoneAgentPlugin(RoutinesMixin, PairingMixin, CareSchedulerMixin, Star):
             "error": (err or verify_err)[-500:] if not verified else "",
         }
 
-    async def _execute_app_policy(self, package: str, action: str, minutes: int = 0, *, source: str = "manual") -> dict[str, Any]:
+    async def _execute_app_policy(self, package: str, action: str, minutes: int = 0, *, source: str = "manual",
+                                  expected_binding: tuple[str, int] | None = None,
+                                  human_approved: bool = False) -> dict[str, Any]:
         """Apply a policy and track per-source ownership.
 
         B02/P1-A: each disable adds a lease for `source`; each enable releases
@@ -4745,7 +4928,7 @@ class PhoneAgentPlugin(RoutinesMixin, PairingMixin, CareSchedulerMixin, Star):
         if action not in {"disable", "suspend", "enable", "unsuspend", "restore"}:
             return {"success": False, "action": action, "package": self._resolve_package(package), "error": "action must be disable or enable"}
         normalized = "disable" if action in {"disable", "suspend"} else "enable"
-        minutes = max(0, min(int(minutes or 0), 1440))
+        minutes = self._int_arg(minutes, 0, 0, 1440)
         source = _text(source, 40).lower() or POLICY_LEGACY_SOURCE
         # Resolve once, so the lease key, the guard set and the device command
         # all use the same package name (aliases must not create two keys).
@@ -4753,6 +4936,11 @@ class PhoneAgentPlugin(RoutinesMixin, PairingMixin, CareSchedulerMixin, Star):
         if not PACKAGE_RE.fullmatch(package) or self._protected_policy_error(package):
             return {"success": False, "action": normalized, "package": package,
                     "error": "invalid or protected Android package"}
+        # The binding and the approval flag only travel with a step that the
+        # task executor dispatched; every other caller sends the plain pair.
+        dispatch = {}
+        if expected_binding is not None or human_approved:
+            dispatch = {"expected_binding": expected_binding, "human_approved": human_approved}
         if normalized == "disable":
             # Register the lease before sending the command, so a crash between
             # the policy call and the bookkeeping does not lose the owner.
@@ -4774,7 +4962,7 @@ class PhoneAgentPlugin(RoutinesMixin, PairingMixin, CareSchedulerMixin, Star):
                         "error_code": "state_persistence_failed", "state_persisted": False,
                         "error": "could not persist policy recovery intent; no command sent"}
             try:
-                result = await self._apply_app_policy(package, normalized)
+                result = await self._apply_app_policy(package, normalized, **dispatch)
             except asyncio.CancelledError:
                 # to_thread cancellation does not cancel an accepted phone
                 # command. Its already-durable deadline must survive the wait.
@@ -4835,7 +5023,7 @@ class PhoneAgentPlugin(RoutinesMixin, PairingMixin, CareSchedulerMixin, Star):
                 "note": f"package remains suspended by {len(remaining)} other source(s)",
             }
         try:
-            result = await self._apply_app_policy(package, normalized)
+            result = await self._apply_app_policy(package, normalized, **dispatch)
         except Exception as exc:  # keep the restore responsibility on a raise
             result = {"success": False, "action": normalized, "package": package,
                       "error": _text(exc, 240)}
@@ -5004,7 +5192,7 @@ class PhoneAgentPlugin(RoutinesMixin, PairingMixin, CareSchedulerMixin, Star):
         if mode in {"start", "on", "enable"}:
             try:
                 minutes = max(5, min(int(minutes), 1440))
-            except (TypeError, ValueError):
+            except (TypeError, ValueError, OverflowError):
                 minutes = 480
             requested: set[str] = set()
             for value in re.split(r"[,\s]+", packages or ""):
@@ -5124,6 +5312,17 @@ class PhoneAgentPlugin(RoutinesMixin, PairingMixin, CareSchedulerMixin, Star):
             approval.decide(False, reason="run_missing")
             self._task_runs.save()
             return "这条任务的记录不见了，没法执行。"
+        if run.status != RUN_WAITING_APPROVAL:
+            # Stopped or already handled: never execute it a second time.
+            approval.decide(False, reason="run_not_waiting")
+            self._task_runs.save()
+            return "这条任务已经处理过了，不会再执行。"
+        if run.subject not in self._allowed_users():
+            # Consent given earlier does not outlive the user's authorization.
+            approval.decide(False, reason="authorization_changed")
+            run.transition(RUN_CANCELLED, error="authorization_changed")
+            self._task_runs.save()
+            return "这条任务发起时的人现在没有使用权限，已取消。"
         if run.summary.get("mode") == "ui":
             result, status = await self._launch_ui_task(run, approval)
             return ("界面任务已开始，可在 Phone Control 查看进度或取消；需要关键操作时会停下来。" if status == 202
@@ -5143,9 +5342,12 @@ class PhoneAgentPlugin(RoutinesMixin, PairingMixin, CareSchedulerMixin, Star):
             self._task_runs.save()
             return "手机现在没连上，没法执行；把它连上再跟我说一次。"
         if not proposed_device:
+            # Made while no phone was registered: it belongs to the phone that
+            # is registered now, and to that phone's role as it is now.
             run.device_id = current_device
             approval.device_id = current_device
             run.summary["device_generation"] = self.device_app.binding()[1]
+            run.summary["device_role_revision"] = self._devices.revision(current_device)
         blocked = self._legacy_task_blocked(run)
         if blocked:
             approval.decide(False, reason=blocked)
@@ -5178,33 +5380,58 @@ class PhoneAgentPlugin(RoutinesMixin, PairingMixin, CareSchedulerMixin, Star):
             return f"批准了，但执行被拒绝：{summary['refused']}。"
         return f"试了，没成功：{_text(run.last_error, 80) or '未知原因'}。"
 
+    async def _release_approved_suspensions(self) -> dict[str, list[str]]:
+        """Restore the apps held by chat-approved suspensions and nothing else."""
+        held = sorted(
+            package for package, leases in self._policy_leases.items() if CHAT_APPROVAL_SOURCE in leases
+        )
+        restored, pending = [], []
+        for package in held:
+            result = await self._execute_app_policy(package, "enable", source=CHAT_APPROVAL_SOURCE)
+            (restored if result.get("success") and result.get("mode") != "still_suspended" else pending).append(package)
+        return {"restored": restored, "pending": pending}
+
     @filter.event_message_type(filter.EventMessageType.GROUP_MESSAGE)
     async def on_group_message(self, event: AstrMessageEvent) -> None:
         """Group confirmation: the 6-digit code sent to private chat approves it."""
         if not self._enabled() or not self._authorized(event):
             return
-        if not self._bool_config("enable_task_execute", False):
-            return
         message = self._event_text(event).strip()
         if not re.fullmatch(r"\d{6}", message):
             return
         user_id = str(self._event_user_id(event))
-        group = _text(getattr(event, "unified_msg_origin", ""), 240)
+        group = _text(getattr(event, "unified_msg_origin", "") or "", 240)
         store = self.__dict__.get("_group_codes") or {}
-        entry = store.pop((user_id, group), None)
+        key = (user_id, group)
+        entry = store.get(key)
         if not entry:
             return
-        if entry["expires"] < time.time() or entry["code"] != message:
-            return
         approval = self._task_runs.approval(entry["approval_id"])
-        if approval is None or not approval.pending():
-            reply = "这条任务已经过期或处理过了。"
-        else:
-            reply = await self._approve_task(approval)
+        if entry["expires"] < time.time() or approval is None or not approval.pending():
+            # Expired or already handled: stop accepting it for this task.
+            store.pop(key, None)
+            return
+        if entry["code"] != message:
+            # A wrong code is kept apart from a used one: mistyping must not
+            # cancel the confirmation the user is still trying to give.
+            try:
+                await asyncio.wait_for(event.send(MessageChain().message("确认码不对，请核对私聊里的 6 位数字。")), timeout=15)
+            except Exception as exc:
+                logger.debug("group confirmation reply failed: %s", _text(exc, 120))
+            return
+        store.pop(key, None)
+        # A proposal that only suspends or restores apps does not depend on the
+        # task switch, exactly as in private chat.
+        run = self._task_runs.run(approval.run_id)
+        allowed, _error, _code = self._decision_write_allowed(run)
+        if not allowed and self._enabled():
+            return
+        reply = await self._approve_task(approval)
         try:
             await asyncio.wait_for(event.send(MessageChain().message(reply)), timeout=15)
         except Exception as exc:
             logger.debug("group confirmation reply failed: %s", _text(exc, 120))
+
     @filter.event_message_type(filter.EventMessageType.PRIVATE_MESSAGE)
     async def on_private_message(self, event: AstrMessageEvent) -> None:
         """Deterministic night-guard release and session memory.
@@ -5233,28 +5460,62 @@ class PhoneAgentPlugin(RoutinesMixin, PairingMixin, CareSchedulerMixin, Star):
         message = self._event_text(event)
         if not message:
             return
-        # A pending proposal can be approved or rejected from chat, so the phone
-        # does not have to be unlocked. Require an explicit approval word.
-        if self._bool_config("enable_task_execute", False):
-            chat_reply = await self._chat_task_decision(user_id, message)
-            if chat_reply is not None:
-                try:
-                    await asyncio.wait_for(event.send(MessageChain().message(chat_reply)), timeout=15)
-                except Exception as exc:
-                    logger.debug("phone agent task decision reply failed: %s", _text(exc, 160))
-                return
-        if not guard_enabled or not NG_RELEASE_RE.search(message):
+
+        async def reply(text: str) -> None:
+            try:
+                await asyncio.wait_for(event.send(MessageChain().message(text)), timeout=15)
+            except Exception as exc:
+                logger.debug("phone agent chat reply failed: %s", _text(exc, 160))
+
+        # Order matters when the same word could mean several things.
+        # 1. The bot has just asked about bedtime: a bare "好" answers that
+        #    question and nothing else.
+        bedtime_reply = await self._bedtime_on_message(user_id, message)
+        if bedtime_reply is not None:
+            await reply(bedtime_reply)
+            return
+        # 2. A pending proposal can be approved or rejected from chat, so the
+        #    phone does not have to be unlocked. An approved suspension is a
+        #    decision the user made per request, so this does not depend on the
+        #    multi-step task switch. Require an explicit approval word.
+        chat_reply = await self._chat_task_decision(user_id, message)
+        if chat_reply is not None:
+            await reply(chat_reply)
+            return
+        # 3. Releasing the apps the user asked to be suspended.
+        if not NG_RELEASE_RE.search(message):
+            return
+        bedtime = self._bedtime_public(user_id)
+        if bedtime.get("status") == BEDTIME_ENFORCED:
+            result = await self._bedtime_release(user_id)
+            if result.get("success"):
+                held = result.get("still_held") or []
+                text = f"已解除睡前约定，恢复 {len(result.get('restored') or [])} 个应用。"
+                if held:
+                    text += f"另有 {len(held)} 个应用仍受其他策略限制。"
+                await reply(text)
+            else:
+                await reply(_text(result.get("error"), 200) or "恢复结果待确认。")
+            return
+        # Suspensions the user approved one by one ("暂停抖音" → 批准) are
+        # released by the same words. Nothing else holds them, so nothing else
+        # has to agree.
+        approved = await self._release_approved_suspensions()
+        if approved["restored"]:
+            await reply(f"已恢复 {len(approved['restored'])} 个应用。")
+            return
+        if not guard_enabled:
             return
         result = await self._night_guard_release(user_id)
         if result.get("success"):
             restored = result.get("restored") or []
-            if restored:
-                reply = f"已解除夜间守护的限制（恢复 {len(restored)} 个应用）"
+            held = result.get("still_suspended") or []
+            if held:
+                text = f"已解除夜间守护，恢复 {len(restored)} 个应用，另有 {len(held)} 个仍受其他策略限制。"
+            elif restored:
+                text = f"已解除夜间守护的限制（恢复 {len(restored)} 个应用）"
             else:
-                reply = "已取消提醒；今晚我不会再管你了，早点睡。"
+                text = "已取消提醒，今晚我不会再管你了，早点睡。"
         else:
-            reply = _text(result.get("error"), 200) or "当前没有需要解除的限制"
-        try:
-            await asyncio.wait_for(event.send(MessageChain().message(reply)), timeout=15)
-        except Exception as exc:
-            logger.debug("phone agent night guard release reply failed: %s", _text(exc, 160))
+            text = _text(result.get("error"), 200) or "当前没有需要解除的限制"
+        await reply(text)

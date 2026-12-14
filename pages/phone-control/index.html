@@ -184,7 +184,7 @@
         <div class="form-section"><h3>设备连接</h3><div class="form-grid">
           <label>控制后端<select id="control_backend"><option value="app">Phone Control App</option><option value="adb" hidden>ADB（旧版诊断）</option></select></label>
           <label data-backend="app">App 共享命令 Token<input id="app_shared_token" type="password" autocomplete="new-password" placeholder="留空保持已配置 Token"></label>
-          <label data-backend="app" class="full">App 直连地址<input id="app_direct_urls" placeholder="http://phone-lan.example:8260,http://phone-tailnet.example:8260" autocapitalize="none" spellcheck="false"><small>多个地址用逗号分隔，按填写顺序尝试，建议内网地址在前。</small></label>
+          <label data-backend="app" class="full">个人版 App 直连地址<input id="app_direct_urls" placeholder="http://phone-lan.example:8260,http://phone-tailnet.example:8260" autocapitalize="none" spellcheck="false"><small>同一台手机的多个地址用逗号分隔。Bot 版自动上报自己的直连地址。</small></label>
         </div></div>
         <div class="form-section"><h3>访问与应用别名</h3><div class="form-grid"><label>允许的 AstrBot 用户 ID<input id="allowed_user_ids" placeholder="多个 ID 用逗号分隔" spellcheck="false"></label><label class="full">App 别名 JSON<textarea id="app_aliases_json" spellcheck="false">{}</textarea><small>将常用名称映射到包名，方便通过聊天操作。</small></label></div></div>
         <p id="saveNotice" class="notice"></p>
@@ -192,9 +192,9 @@
     </section>
 
     <section id="pairing" class="view" aria-label="设备配对">
-      <article class="panel"><div class="panel-head"><div><h2>扫码连接手机</h2><p>配对码两分钟有效、只可使用一次。手机获得独立凭据，可随时撤销。</p></div></div>
+      <article class="panel"><div class="panel-head"><div><h2>扫码连接手机</h2><p>配对码两分钟有效、只可使用一次。手机获得独立凭据，可随时撤销；换机或恢复出厂设置后先「移除」旧设备，新手机才能接替它的位置。</p></div></div>
         <div class="form-grid"><label>设备用途<select id="pairKind"><option value="bot">Bot 专用机</option><option value="personal">个人手机</option></select></label>
-        <label>重新配对设备 ID（新设备留空）<input id="pairReplace" autocomplete="off" placeholder="仅在替换该设备凭据时填写"></label></div>
+        <label>重新配对设备 ID（新设备留空）<input id="pairReplace" autocomplete="off" placeholder="同一台手机凭据丢失时填写它的 ID"></label></div>
         <div class="actions"><button id="pairCreateBtn" class="primary">生成配对码</button><button id="pairRefreshBtn">刷新设备状态</button></div>
         <p id="pairNotice" class="notice"></p><img id="pairQr" hidden alt="一次性设备配对二维码" style="max-width:300px;background:white;padding:12px;border-radius:12px">
         <label>无法扫码时，在手机粘贴这段配对信息<textarea id="pairPayload" readonly spellcheck="false"></textarea></label>
@@ -214,14 +214,17 @@
   </main>
 </div>
 <script>
-const fallback = { apiGet: async () => ({success:false,error:'插件页面桥接不可用'}), apiPost: async () => ({success:false,error:'插件页面桥接不可用'}) };
+const missingBridge = async () => ({success:false,error:'插件页面桥接不可用，请在 AstrBot 4.25+ 的管理面板中打开此页'});
+const fallback = { apiGet: missingBridge, apiPost: missingBridge };
 const bridge = window.AstrBotPluginPage || fallback;
 const $ = id => document.getElementById(id);
 const text = value => value === null || value === undefined || value === '' ? '--' : String(value);
 const pending = new Map();
 const dirtyFields = new Set();
 const savedValues = new Map();
-const configFields = ['control_backend','app_direct_urls','allowed_user_ids','app_aliases_json','sleep_guard_packages','sleep_guard_exempt_apps'];
+const settingsFields = ['control_backend','app_direct_urls','allowed_user_ids','app_aliases_json'];
+const policyFields = ['sleep_guard_packages','sleep_guard_exempt_apps'];
+const configFields = [...settingsFields, ...policyFields];
 const secretFields = ['app_shared_token'];
 let configRevision = 0;
 let hasStatusSnapshot = false;
@@ -263,7 +266,7 @@ function markDirty(key) {
   renderDraftStatus();
 }
 function renderDraftStatus() {
-  const count = [...dirtyFields].filter(key => !['sleep_guard_packages','sleep_guard_exempt_apps'].includes(key)).length;
+  const count = [...dirtyFields].filter(key => !policyFields.includes(key)).length;
   $('configDraftStatus').textContent = count ? `有 ${count} 项修改尚未保存` : '修改后保存，后台刷新会保留尚未保存的内容。';
 }
 function fillConfig(config) {
@@ -432,7 +435,7 @@ function saveConfig() {
       const parsed = JSON.parse(aliases);
       if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw Error('App 别名必须是 JSON 对象');
     }
-    const submitted = Object.fromEntries(configFields.slice(0,5).map(key => [key,$(key).value]));
+    const submitted = Object.fromEntries(settingsFields.map(key => [key,$(key).value]));
     secretFields.forEach(key => { if ($(key).value.trim()) submitted[key] = $(key).value; });
     configRevision++;
     const result = await post('config',submitted);
@@ -444,7 +447,7 @@ function saveConfig() {
 }
 function savePolicyDefaults() {
   return runAction('policy-config','policyConfigNotice',['policyConfigSaveBtn'],async () => {
-    const submitted = Object.fromEntries(configFields.slice(5).map(key => [key,$(key).value]));
+    const submitted = Object.fromEntries(policyFields.map(key => [key,$(key).value]));
     configRevision++;
     const result = await post('config',submitted);
     configRevision++;
@@ -618,16 +621,33 @@ function clearPairingCode() {
   if (pairExpiryTimer !== null) clearTimeout(pairExpiryTimer);
   pairExpiryTimer = null;
 }
+const ROLE_LABELS = {personal:'主力机', bot:'Bot 机', unassigned:'未分配'};
+function deviceRow(row) {
+  const id = escapeHtml(row.device_id);
+  const name = [escapeHtml(row.label || ''), ROLE_LABELS[row.role] || '', escapeHtml(row.device_kind)].filter(Boolean).join(' · ');
+  const state = row.paired === false ? '旧方式连接' : row.revoked ? '已撤销' : row.online ? '在线' : '离线';
+  const revoke = row.paired === false ? '' : `<button type="button" data-revoke-device="${id}" ${row.revoked?'disabled':''}>${row.revoked?'已撤销':'撤销连接'}</button>`;
+  return `<div class="row"><span>${name} · ${escapeHtml(state)}<br><small>${id}</small></span><span>${revoke}<button type="button" data-forget-device="${id}">移除</button></span></div>`;
+}
 function loadPairing() {
   return runAction('pairing-read','pairNotice',['pairRefreshBtn'],async () => {
     const data = await get('app/pairing');
     const rows = Array.isArray(data.devices) ? data.devices : [];
-    $('pairDevices').innerHTML = rows.map(row => `<div class="row"><span>${escapeHtml(row.device_id)} · ${escapeHtml(row.device_kind)}</span><button type="button" data-revoke-device="${escapeHtml(row.device_id)}" ${row.revoked?'disabled':''}>${row.revoked?'已撤销':'撤销连接'}</button></div>`).join('');
+    $('pairDevices').innerHTML = rows.map(deviceRow).join('') || '<div class="row"><span>还没有登记任何设备。</span></div>';
     document.querySelectorAll('[data-revoke-device]').forEach(button => {
       button.onclick = () => runAction('pair-revoke:'+button.dataset.revokeDevice,'pairNotice',[button],async () => {
         await post('app/pairing/revoke',{device_id:button.dataset.revokeDevice});
         clearPairingCode(); await loadPairing(); setNotice('pairNotice','已撤销该设备的连接凭据',true);
       });
+    });
+    document.querySelectorAll('[data-forget-device]').forEach(button => {
+      button.onclick = () => {
+        if (!window.confirm('移除后这台设备要重新扫码配对才能连接。确定移除吗？')) return;
+        return runAction('pair-forget:'+button.dataset.forgetDevice,'pairNotice',[button],async () => {
+          await post('app/pairing/forget',{device_id:button.dataset.forgetDevice});
+          clearPairingCode(); await loadPairing(); setNotice('pairNotice','已移除该设备，它的位置可以由新手机接替',true);
+        });
+      };
     });
     setNotice('pairNotice',data.ready ? '配对服务就绪 · '+text(data.public_url) : '请在插件配置启用设备配对，并填写网关监听地址与手机可访问的地址。',data.ready);
   });

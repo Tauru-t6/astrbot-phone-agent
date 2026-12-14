@@ -148,6 +148,43 @@ class CompanionV2Tests(unittest.IsolatedAsyncioTestCase):
             await adapter.conversation_material(self.context, 'bot:FriendMessage:someone-else', USER)
         self.context.conversation_manager.get_curr_conversation_id.assert_not_awaited()
 
+    async def test_missing_delivery_receipt_does_not_claim_success(self):
+        self.context.send_message.return_value = None
+        self.provider.text_chat.return_value.completion_text = '{"intent":"send_message","message":"聊聊吗"}'
+        result = await self.evaluate()
+        self.assertFalse(result['sent'])
+        self.assertFalse(result['delivered'])
+        self.assertEqual(result['outcome'], 'unknown')
+        self.assertEqual(self.plugin._decision_count[USER], 1)
+        self.assertEqual(self.plugin._reservations_for(USER)[0]['status'], 'unknown')
+
+    async def test_timeout_keeps_the_send_slot_and_does_not_retry(self):
+        self.context.send_message.side_effect = asyncio.TimeoutError()
+        self.provider.text_chat.return_value.completion_text = '{"intent":"send_message","message":"聊聊吗"}'
+        result = await self.evaluate()
+        self.assertIs(result['sent'], False)
+        self.assertEqual(result['reason'], 'delivery_unconfirmed')
+        self.assertEqual(self.plugin._decision_count[USER], 1)
+        self.context.send_message.assert_awaited_once()
+
+    async def test_ledger_keeps_pending_and_only_recent_terminal_records(self):
+        self.plugin._decision_count[USER] = 1
+        for i in range(32):
+            self.plugin._reservations[str(i)] = {'id': str(i), 'user_id': USER,
+                'status': 'generated' if i == 0 else 'delivered'}
+        self.assertTrue(self.plugin._save_decision_budget())
+        rows = json.loads(self.plugin._decision_budget_path().read_text(encoding='utf-8'))['users'][USER]['reservations']
+        self.assertEqual([item['id'] for item in rows], ['0'] + [str(i) for i in range(12, 32)])
+        self.assertEqual(len(self.plugin._reservations), 21)
+
+    async def test_repeated_discovery_skips_snapshot_write_and_unload_marks_it_offline(self):
+        path = self.plugin._care_status_path()
+        with patch.object(self.plugin, '_phone', return_value=self.phone), patch.object(module.os, 'replace') as replace:
+            await self.plugin._install_bridge_once()
+            replace.assert_not_called()
+        await self.plugin.terminate()
+        self.assertFalse(json.loads(path.read_text(encoding='utf-8'))['bridge']['installed'])
+
     async def test_false_delivery_receipt_not_counted_as_success(self):
         self.context.send_message.return_value = False
         self.provider.text_chat.return_value.completion_text = '{"intent":"send_message","message":"聊聊吗"}'

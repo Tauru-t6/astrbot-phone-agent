@@ -72,7 +72,10 @@ class DeviceFleetTests(unittest.TestCase):
         primary, restarted = self.new_fleet()
         self.assertEqual(restarted.primary_id, "")
         self.assertEqual(restarted.role("bot-1"), "bot")
-        self.assertIsNone(restarted.backend("bot-1"))
+        # The listed phone keeps a transport to answer with, but nothing of the
+        # earlier registration: no routes and no status until the App returns.
+        self.assertEqual(restarted.backend("bot-1").binding(), ("", 0))
+        self.assertIsNone(restarted.backend("bot-1").registration())
         self.assertEqual(restarted.public(), [{"device_id": "bot-1", "label": "专用设备",
                          "role": "bot", "device_kind": "bot", "online": False, "app_version": ""}])
         self.assertTrue(restarted.register({"device_id": "bot-1", "device_kind": "bot"})["success"])
@@ -283,6 +286,79 @@ class DeviceFleetTests(unittest.TestCase):
         self.assertTrue(row["online"])
         self.assertEqual(row["app_version"], "0.4.0")
         self.assertEqual(set(row), {"device_id", "label", "role", "device_kind", "online", "app_version"})
+
+    def test_a_listed_device_that_has_not_registered_is_not_unknown(self):
+        self.assert_registered("bot-1", "bot")
+        _, restarted = self.new_fleet()
+        backend = restarted.backend("bot-1")
+        self.assertIsNotNone(backend)
+        self.assertIs(restarted.backend("bot-1"), backend)
+        self.assertEqual(backend.direct_urls(), [])
+        self.assertIsNone(backend.last_status())
+        # An unknown id is still unknown.
+        self.assertIsNone(restarted.backend("bot-2"))
+
+    def test_forgetting_the_personal_phone_frees_its_slot_for_a_new_one(self):
+        self.assert_registered()
+        self.primary.record_device_status({"battery_percent": 50, "reported_at": time.time()})
+        binding = self.primary.binding()
+        self.primary.unbind()
+        self.assertTrue(self.fleet.forget("personal-1"))
+        self.assertEqual(self.fleet.rows, {})
+        self.assertEqual(self.fleet.primary_id, "")
+        self.assertIsNone(self.fleet.backend("personal-1"))
+        stored = json.loads(self.fleet.path.read_text(encoding="utf-8"))
+        self.assertEqual(stored, {"version": 2, "personal_device_id": "", "devices": {}})
+        # A reset phone registers under a new id and takes over as personal.
+        result = self.assert_registered("phone-2", "personal")
+        self.assertEqual(result["device_role"], "personal")
+        self.assertIs(self.fleet.backend("phone-2"), self.primary)
+        # The new phone starts without the old one's status sample.
+        self.assertIsNone(self.primary.last_status())
+        # Unbinding and the new registration each moved the generation, so a
+        # command that still holds the old binding is answered with device_changed.
+        self.assertEqual(self.primary.binding()[1], binding[1] + 2)
+        _, restarted = self.new_fleet()
+        self.assertEqual(restarted.primary_id, "phone-2")
+
+    def test_forgetting_a_bot_frees_the_bot_role(self):
+        self.assert_registered()
+        self.assert_registered("bot-1", "bot")
+        bot = self.fleet.backend("bot-1")
+        bot.record_device_status({"battery_percent": 80, "reported_at": time.time()})
+        bot.unbind()
+        self.assertFalse(self.fleet.forget("bot-1"))
+        self.assertIsNone(self.fleet.backend("bot-1"))
+        self.assertEqual(self.fleet.public()[0]["device_id"], "personal-1")
+        self.assert_registered("bot-2", "bot")
+        self.assertEqual(self.fleet.role("bot-2"), "bot")
+
+    def test_a_personal_phone_that_is_still_registered_cannot_be_forgotten(self):
+        self.assert_registered()
+        before = self.fleet.path.read_bytes()
+        with self.assertRaisesRegex(ValueError, "device_still_bound"):
+            self.fleet.forget("personal-1")
+        self.assertEqual(self.fleet.path.read_bytes(), before)
+        self.assertEqual(self.primary.binding()[0], "personal-1")
+
+    def test_forgetting_an_unknown_or_invalid_device_changes_nothing(self):
+        self.assert_registered()
+        before = self.fleet.path.read_bytes()
+        for value in ["missing", "", "../personal-1", [], None]:
+            with self.subTest(value=value), self.assertRaisesRegex(ValueError, "unknown_device"):
+                self.fleet.forget(value)
+        self.assertEqual(self.fleet.path.read_bytes(), before)
+
+    def test_a_failed_forget_write_keeps_the_device_and_its_file(self):
+        self.assert_registered()
+        self.primary.unbind()
+        before = self.fleet.path.read_bytes()
+        with patch.object(self.fleet, "_save", side_effect=OSError("synthetic disk failure")):
+            with self.assertRaises(OSError):
+                self.fleet.forget("personal-1")
+        self.assertEqual(self.fleet.path.read_bytes(), before)
+        self.assertEqual(self.fleet.primary_id, "personal-1")
+        self.assertEqual(self.fleet.role("personal-1"), "personal")
 
 
 if __name__ == "__main__":

@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.12.2] - 2026-12-15
+
+- Add an optional direct connection check to the diagnostics API. The plugin contacts the registered phone and verifies the returned device ID. Upgrade the plugin before testing with Android App 0.6.2.
+- Add bedtime agreements in chat. Users can reschedule or cancel an agreement. At the agreed time, the plugin waits for explicit confirmation before suspending apps and tracks restrictions separately for each user.
+- Preserve existing device roles across reconnects, support replacing or forgetting a phone, and count paired and registered devices toward the same four-device limit.
+- Recheck phone status and permissions before starting scheduled tasks, release unused reservations, and distinguish confirmed delivery from unknown notification outcomes.
+- Save the sleep guard package list from the dashboard and reduce duplicate audit entries for repeated registrations and heartbeats.
+- Update the optional Relay and Xiaomi sync service templates. Back up the existing queue and check service paths before changing a running Relay installation.
+
 ## [0.12.1] - 2026-12-03
 
 Revision release addressing the 2026-12-03 recheck of 0.12.0. No new features.

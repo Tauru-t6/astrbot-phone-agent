@@ -1,8 +1,8 @@
 # Phone Control · AstrBot 手机控制插件
 
-[项目主页](README.md) · [English guide](README.en.md) · [界面任务与双设备](docs/UI_TASKS.md) · [更新日志](CHANGELOG.md) · [0.12 升级说明](docs/RELEASE_0_12.md) · [App API v2](docs/APP_API_V2.md)
+[项目主页](README.md) · [English guide](README.en.md) · [界面任务与双设备](docs/UI_TASKS.md) · [更新日志](CHANGELOG.md) · [0.12 升级说明](docs/RELEASE_0_12.md) · [App API v3](docs/APP_API_V2.md)
 
-让 AstrBot 通过聊天了解和控制 Android 手机。插件版本 **0.12.1**，配套 Android App **0.6.1**，分为两个安装包：
+让 AstrBot 通过聊天了解和控制 Android 手机。插件版本 **0.12.2**，配套 Android App **0.6.2**，分为两个安装包：
 
 - **个人版（Phone Control）**：装在主力机上，负责感知、提醒和夜间守护。它上报电量、前台应用和使用时长，同步 Health Connect 健康，转发通知，创建提醒，并在深夜刷视频时警告、暂停和恢复应用。**不接受远程操控**：没有截屏、读屏、点击、滑动、输入，也没有界面自动化。
 - **Bot 版（Phone Control Bot）**：装在 Bot 专用机上，是唯一执行远程控制和已批准界面任务的设备，可打开应用、按节点点击、输入已批准的文字、滚动和返回。
@@ -22,9 +22,9 @@ Android App：[AstrBot Phone Agent App](https://github.com/Tauru-t6/astrbot-phon
 | 夜间守护（警告、暂停或恢复视频应用） | 支持 | 不支持 |
 | 聊天提醒（到期发回原会话） | 支持 | 不支持 |
 | 固定动作（`phone_action`） | 仅感知类与暂停/恢复类 | 不经此工具，走界面任务 |
-| 界面任务（观察、选择、执行、核验） | 发起与审批 | 执行（唯一执行端） |
+| 界面任务（观察、选择、执行、核验） | 通过聊天发起和批准 | 唯一执行端，可审批本机任务 |
 | 截屏、读屏、点击、滑动、输入 | 手机端与服务端都拒绝 | 支持（危险动作需手机端确认） |
-| 任务收藏、接手续跑、Bot 日程 | 发起与审批 | 执行 |
+| 任务收藏、接手续跑、Bot 日程 | 扫码凭据限本机范围 | 管理本机任务并执行 |
 | 扫码配对与设备自检 | 支持 | 支持 |
 
 ## 一、整体结构
@@ -45,7 +45,7 @@ Android App：[AstrBot Phone Agent App](https://github.com/Tauru-t6/astrbot-phon
 
 ## 二、前置条件
 
-- 一台运行 AstrBot 4.22 或更高版本的服务器（面板功能建议 4.25+）。
+- 核心插件要求 AstrBot 4.22+，专属 Phone Control 管理页面需要 AstrBot 4.25+。
 - 主力机安装个人版，Bot 专用机安装 Bot 版，两台都安装 Shizuku。
 - 手机与服务器通过可信局域网或同一个 Tailscale tailnet 互访；也可以部署 Relay 作为兜底（见「Relay 兜底部署」）。
 - 手机上启动 Shizuku 并给对应的 App 授权。主力机只为夜间守护的暂停/恢复保留 Shizuku，其余功能不需要。
@@ -203,7 +203,7 @@ Docker、面板或手动命令启动的，用对应方式重启 AstrBot。
 
 相对路径统一解析到 AstrBot 的 `data/plugin_data/astrbot_plugin_phone_agent/` 下，只有绝对路径会写到其他位置。提醒、时间线、通知和任务文件可能含个人文本，不要提交到 Git。
 
-`app_direct_urls` 示例：`http://phone-lan.example:8260,http://phone-tailnet.example:8260`。最多取前 8 个不重复的地址，建议把内网地址放在 Tailscale 地址之前。插件会按顺序对候选地址做健康检查（每个最多约 3 秒），直连与 Relay 共用同一个命令总超时。
+`app_direct_urls` 只填写同一台个人版手机的备用地址，例如 `http://192.168.1.20:8260,http://100.64.1.20:8260`。Bot 版自行注册本机地址，默认端口为 `8261`。每台设备最多取前 8 个不重复的地址，建议把内网地址放在 Tailscale 地址之前。插件按顺序探测候选地址，直连与 Relay 共用同一个命令总超时。
 
 ## 六、连接手机
 
@@ -248,6 +248,8 @@ Docker、面板或手动命令启动的，用对应方式重启 AstrBot。
 公网地址必须使用 HTTPS；HTTP 配对只接受本机、局域网或 Tailscale 地址。网关绑定本机地址时，手机需要通过相应的代理访问，不能直接连接 `127.0.0.1`。
 
 配对成功后，可以在面板中单独撤销某台设备。撤销后该设备的后续请求和任务步骤都会被拒绝，要继续使用需要重新配对。如果配对码已兑换但设备没有完成注册（例如响应丢失），在面板中对同一个设备 ID 重新生成配对码即可恢复。
+
+换机或恢复出厂设置后，手机会以新的设备 ID 出现。先在设备列表里对旧设备点「移除」——撤销只会作废凭据，旧设备仍然占着主力机或 Bot 的位置——再用相同用途生成新的配对码。
 
 ### 6.3 手动填写（备用）
 
@@ -333,7 +335,7 @@ Dashboard 由管理员登录鉴权。聊天白名单不能当作 Dashboard 的�
 
 任何会改变手机的动作，默认都要先经人批准。
 
-1. **服务端提案**：`phone_action` 中的可变动作（打开或关闭应用、点击、输入、锁屏、唤醒、返回桌面等）会返回 `approval_required`，并提示改用 `phone_task_propose`，不会直接执行。只有显式开启 `allow_legacy_direct_phone_action`（仅对 ADB 诊断后端有意义）才允许直接执行。
+1. **服务端提案**　使用 App 后端时，`phone_action` 面向个人版手机。暂停单个应用或默认列表时会返回 `awaiting_approval=true`，恢复可直接执行。打开应用、点击、输入等界面操作请通过 `phone_ui_task` 向 Bot 版提交提案。`allow_legacy_direct_phone_action` 仅适用于 ADB 诊断后端。
 2. **范围审批**：界面任务绑定设备、单个应用、允许输入的原文、完成条件和步数上限。批准在 App 的「待你决定」或手机悬浮卡片中完成。模型只能选择页面上的节点，不能自造坐标或扩大范围。
 3. **手机端确认**：截屏、读屏、点击、输入、定位等危险动作会在手机上弹窗确认，可以在「隐私与自动化」中逐项放行。默认只有截图免确认；连续执行界面任务还需要在 Bot 机上明确打开「读取界面节点」和「操作界面」两项免确认。
 
@@ -378,7 +380,7 @@ Dashboard 由管理员登录鉴权。聊天白名单不能当作 Dashboard 的�
 在 Bot 手机的 B 站搜索 Kotlin 入门，把前三个标题发给我
 ```
 
-收到提案后，在 App 中核对设备、应用、允许输入的文字、完成条件和步数上限，再批准。结果只回传你选定的字段（标题必选，作者、时长、链接可为空），1–10 条，全部来自重新读屏核验过的页面内容。
+收到提案后，核对设备、应用、允许输入的文字、完成条件和步数上限，在发起者的私聊或 Bot 机的审批界面确认。扫码配对的个人版凭据只能审批本机任务。结果只回传你选定的字段（标题必选，作者、时长、链接可为空），1–10 条，全部来自重新读屏核验过的页面内容。
 
 限制：
 
@@ -650,7 +652,7 @@ systemctl --user --no-pager status phone-agent-relay.service
 journalctl --user -u phone-agent-relay.service -n 60 --no-pager
 ```
 
-仓库还提供了系统级的 [`phone-agent-relay.service`](deploy/relay/phone-agent-relay.service) 模板。使用它时，需要按自己的部署修改 `ExecStart`、`RELAY_STATE`、`ReadWritePaths` 和 Token，不要把系统级模板的 `multi-user.target` 当成用户服务的启动目标。
+系统级部署可用 [phone-agent-relay.service](deploy/relay/phone-agent-relay.service)。将脚本安装到 `/opt/phone-agent-relay/relay_server.py`，把上面的环境配置保存到仅 root 可读的 `/etc/phone-agent-relay.env`（0600）。systemd 用动态用户运行服务，管理 `/var/lib/phone-agent-relay/`。迁移时先停止旧服务并备份原状态文件，将队列迁入 `relay_state.json` 并核实新服务可读写后再切换入口。
 
 退出 SSH 后要继续运行，可由管理员为该用户启用 linger。注意区分 `systemctl --user` 和系统级的 `sudo systemctl`。
 
@@ -714,7 +716,7 @@ App 的命令带有 `created_at` 和 `deadline`，过期后手机会拒绝执行
 
 | 工具 | 用途 | 开关 |
 | --- | --- | --- |
-| `phone_action` | 执行白名单内的固定手机动作；在主力机上只有感知类与暂停/恢复类动作可用，可变动作会要求改走提案 | 无（常驻） |
+| `phone_action` | 个人版感知、发起待批准的应用暂停、直接解除限制 | 无（常驻） |
 | `phone_task_propose` | 规划一个多步骤的固定任务，生成待批准的提案 | `enable_task_execute` |
 | `phone_ui_task` | 为 Bot 机生成一个界面任务提案 | `enable_ui_tasks`、`enable_task_execute`、`enable_observe_tool` |
 | `phone_task_status` | 查询某个任务的进度和已核验的结果 | 无（常驻） |
@@ -757,7 +759,7 @@ App 的命令带有 `created_at` 和 `deadline`，过期后手机会拒绝执行
 - [主动上下文插件源码和配置](companion-context)
 - [xiaomi-sync 包装脚本和服务模板](deploy/xiaomi-sync)
 - [Relay 服务和模板](deploy/relay)
-- [App API v2](docs/APP_API_V2.md)
+- [App API v3](docs/APP_API_V2.md)
 - [界面任务与双设备](docs/UI_TASKS.md)
 - [更新日志](CHANGELOG.md)
 

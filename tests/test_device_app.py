@@ -253,6 +253,34 @@ class ExecuteTests(unittest.TestCase):
         self.backend.record_device_status({"battery_percent": 80, "reported_at": now - 30})
         self.assertEqual(self.backend.last_status()["battery_percent"], 50)
 
+    def test_unbind_invalidates_the_old_binding_and_clears_cached_state(self):
+        self._register()
+        old = self.backend.binding()
+        self.backend.record_device_status({"battery_percent": 40, "reported_at": device_app.time.time()})
+        self.backend.unbind()
+        self.assertEqual(self.backend.binding(), ("", old[1] + 1))
+        self.assertIsNone(self.backend.registration())
+        self.assertIsNone(self.backend.last_status())
+        self.assertEqual(self.backend.recent_results(), [])
+        with patch.object(self.backend, "_http_json") as http:
+            result = self.backend._direct_command(self.backend.build_envelope("ping"), 5, expected_binding=old)
+        self.assertEqual(result["error_code"], "device_changed")
+        http.assert_not_called()
+
+    def test_relay_waits_for_registration_once_any_phone_is_paired(self):
+        self.backend._config.update(relay_base_url="https://relay.example", relay_token="test")
+        self.backend.token_lookup = lambda device: (False, "")
+        self.backend.paired_deployment = lambda: True
+        # Nothing is registered: a Relay task would carry no target and could
+        # be claimed by any phone, so the command stops here.
+        with patch.object(self.backend, "_http_json") as http:
+            result = self.backend.execute("ping", {})
+        self.assertEqual(result["error_code"], "not_registered")
+        http.assert_not_called()
+        # A deployment that never paired keeps the legacy untargeted fallback.
+        self.backend.paired_deployment = lambda: False
+        self.assertTrue(self.backend.relay_enabled())
+
 
 class FailoverTests(unittest.TestCase):
     def setUp(self):

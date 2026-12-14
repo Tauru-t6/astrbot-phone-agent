@@ -132,6 +132,14 @@ class DeviceFleet:
         self.backends[device] = self.primary
         return True
 
+    def _new_backend(self, device_id):
+        digest = hashlib.sha256(device_id.encode()).hexdigest()[:24]
+        timeline = self.path.parent / ("device_" + digest + "_timeline.json")
+        backend = DeviceAppBackend(_DeviceConfig(self.config, device_id, timeline), self.audit)
+        backend.token_lookup = getattr(self, "token_lookup", None)
+        backend.paired_deployment = getattr(self, "paired_deployment", None)
+        return backend
+
     def backend(self, device_id=None):
         with self.lock:
             try:
@@ -146,7 +154,13 @@ class DeviceFleet:
             if not _valid_id(device_id) or device_id not in self.rows:
                 return None
             backend = self.backends.get(device_id)
-            if backend and backend.binding()[0] not in {"", device_id}:
+            if backend is None:
+                # A known device whose App has not registered since the plugin
+                # loaded. It gets an unregistered transport, so status and
+                # diagnostics can say "waiting for registration" rather than
+                # treating a listed phone as unknown.
+                backend = self.backends[device_id] = self._new_backend(device_id)
+            if backend.binding()[0] not in {"", device_id}:
                 return None
             return backend
 
@@ -179,10 +193,9 @@ class DeviceFleet:
             primary = primary_id == device_id
             backend = self.primary if primary else self.backends.get(device_id)
             if backend is None:
-                digest = hashlib.sha256(device_id.encode()).hexdigest()[:24]
-                timeline = self.path.parent / ("device_" + digest + "_timeline.json")
-                backend = DeviceAppBackend(_DeviceConfig(self.config, device_id, timeline), self.audit)
+                backend = self._new_backend(device_id)
             backend.token_lookup = getattr(self, "token_lookup", None)
+            backend.paired_deployment = getattr(self, "paired_deployment", None)
 
             rows = dict(self.rows)
             if not existing:
@@ -204,6 +217,33 @@ class DeviceFleet:
             result.update(device_role=rows[device_id]["role"], device_kind=kind,
                           personal_device_id=self.primary_id)
             return result
+
+    def forget(self, device_id):
+        """Remove a device for good and free its role for a replacement phone.
+
+        Unlike revoking a credential, this deletes the row: a reset or replaced
+        phone keeps a new device id, so the old one has to go before the new
+        one can take the role. The caller unbinds the transport first; a
+        personal device that is still registered is refused here, because
+        _adopt_legacy_primary would otherwise put it straight back.
+        Returns whether the device held the personal role.
+        """
+        with self.lock:
+            if self._invalid:
+                raise ValueError("device_registry_invalid")
+            if not self._adopt_legacy_primary():
+                raise ValueError("device_binding_mismatch")
+            if not _valid_id(device_id) or device_id not in self.rows:
+                raise ValueError("unknown_device")
+            was_primary = device_id == self.primary_id
+            if was_primary and self.primary.binding()[0] == device_id:
+                raise ValueError("device_still_bound")
+            rows = {key: row for key, row in self.rows.items() if key != device_id}
+            primary_id = "" if was_primary else self.primary_id
+            self._save(primary_id, rows)
+            self.backends.pop(device_id, None)
+            self.primary_id, self.rows = primary_id, rows
+            return was_primary
 
     def assign(self, device_id, role, label=None):
         with self.lock:

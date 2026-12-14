@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Phone Agent relay: a tiny public queue between AstrBot and the phone.
 
-The phone's Operit workflow polls GET /poll; AstrBot's plugin pushes tasks
+The Android app polls GET /poll. AstrBot's plugin pushes tasks
 with POST /task and reads results with GET /result/<id>. All endpoints
 require the shared bearer token. State is a single JSON file so a restart
 never loses pending work.
@@ -22,6 +22,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
+VERSION = "0.12.2"
 STATE_PATH = Path(os.environ.get("RELAY_STATE", Path(__file__).parent / "relay_state.json"))
 TOKEN = os.environ.get("RELAY_TOKEN", "").strip()
 HOST = os.environ.get("RELAY_HOST", "127.0.0.1")
@@ -41,9 +42,7 @@ MAX_BODY_BYTES = 4 * 1024 * 1024
 REQUEST_TIMEOUT_SECONDS = 15.0
 DEVICE_HEADER = "X-Relay-Device-ID"
 MAX_DEVICE_ID_LENGTH = 128
-# Device identity is required by default so a second phone cannot submit a
-# result for a task claimed by the first phone. Set to false only for legacy
-# workflows that cannot send custom headers.
+# Older deployments may still have clients without the device header.
 REQUIRE_DEVICE_ID = os.environ.get("RELAY_REQUIRE_DEVICE_ID", "0").strip().lower() not in {"0", "false", "no", "off"}
 RATE_LIMIT_WINDOW_SECONDS = 60.0
 RATE_LIMIT_REQUESTS = max(1, int(os.environ.get("RELAY_RATE_LIMIT", "120")))
@@ -59,8 +58,9 @@ def _persist(state: dict | None = None) -> None:
     target_state = _state if state is None else state
     STATE_PATH.parent.mkdir(parents=True, exist_ok=True)
     tmp = STATE_PATH.with_name(STATE_PATH.name + "." + uuid.uuid4().hex + ".tmp")
+    descriptor = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     try:
-        with tmp.open("w", encoding="utf-8") as handle:
+        with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
             json.dump(target_state, handle, ensure_ascii=False, allow_nan=False)
             handle.flush()
             os.fsync(handle.fileno())
@@ -363,7 +363,7 @@ class RelayHandler(BaseHTTPRequestHandler):
         if self._rate_limited("get"):
             return
         if path == "/health":
-            self._reply(200, {"success": True, "service": "phone-agent-relay", "version": "0.10.0", "require_device_id": REQUIRE_DEVICE_ID,
+            self._reply(200, {"success": True, "service": "phone-agent-relay", "version": VERSION, "require_device_id": REQUIRE_DEVICE_ID,
                               "targeted_tasks": True, "targeted_polling": True})
             return
         if path == "/poll":

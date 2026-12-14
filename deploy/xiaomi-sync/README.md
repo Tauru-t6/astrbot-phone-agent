@@ -3,8 +3,7 @@
 This directory contains the server-side timer wrapper for
 [`xiaomi-health-sync`](https://github.com/ridd1ot/xiaomi-health-sync).
 It provides the SQLite health-data source and remains available alongside the
-optional [Health Connect source](../../docs/HEALTH_CONNECT.md) in plugin 0.9.2
-and App 0.3.27. An independent Android Health Bridge is not required.
+optional [Health Connect source](../../docs/HEALTH_CONNECT.md) on personal phones.
 
 Set `health_data_source=health_db` to always query this database, or use `auto`
 to fall back to it when the current phone has no fresh Health Connect summary.
@@ -14,7 +13,7 @@ Enabling Health Connect does not stop this timer.
 The expected server layout is:
 
 ```text
-/home/tauru/data/xiaomi_health_sync/
+$HOME/data/xiaomi_health_sync/
   .venv/bin/python
   data/token.json
   data/health.db
@@ -24,7 +23,8 @@ The expected server layout is:
 `sync-health.sh` runs `health_vault.cli sync`, keeps the Xiaomi token file at
 mode `600`, and uses `HEALTH_SYNC_DAYS` (default `7`) to control the lookback.
 The supplied user systemd timer runs it every 30 minutes and catches up after
-a reboot.
+a reboot. Each run has a ten-minute time limit. For a custom install, set
+`XIAOMI_SYNC_DIR` and update `ExecStart` to point to the installed script.
 
 Install the units for the account that owns AstrBot:
 

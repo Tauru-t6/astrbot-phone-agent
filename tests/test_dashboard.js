@@ -105,6 +105,21 @@ test('background status refresh preserves settings and policy drafts across tabs
   assert.equal(d.elements.get('app_shared_token').value,'secret draft');
 });
 
+test('settings and policy defaults submit only the fields in their own form',async()=>{
+  const d=await dashboard();
+  d.edit('allowed_user_ids','owner2');
+  d.edit('sleep_guard_packages','draft-video');
+  d.edit('sleep_guard_exempt_apps','draft-chat');
+  await d.context.saveConfig();
+  const settings=d.calls.find(call=>call.method==='post').body;
+  assert.equal(settings.allowed_user_ids,'owner2');
+  assert.equal('sleep_guard_packages' in settings,false);
+  assert.equal('sleep_guard_exempt_apps' in settings,false);
+  await d.elements.get('policyConfigSaveBtn').onclick();
+  const policy=d.calls.filter(call=>call.method==='post')[1].body;
+  assert.deepEqual({...policy},{sleep_guard_packages:'draft-video',sleep_guard_exempt_apps:'draft-chat'});
+});
+
 test('save deduplicates requests and keeps edits made while awaiting the server',async()=>{
   const d=await dashboard(), response=deferred();
   d.transport.post=()=>response.promise;
@@ -268,4 +283,43 @@ test('pairing device list escapes attacker-controlled names',async()=>{
   const body=d.elements.get('pairDevices').innerHTML;
   assert.doesNotMatch(body,/<(?:img|script)\b/);
   assert.match(body,/&lt;img/);
+});
+
+test('a listed device is removed only after the owner confirms',async()=>{
+  const rows=[
+    {device_id:'phone-old',device_kind:'personal',revoked:true,paired:true,role:'personal',label:'我的手机',online:false},
+    {device_id:'legacy-1',device_kind:'personal',paired:false,role:'unassigned',label:'新设备',online:false}];
+  const d=await dashboard();
+  let listed=rows;
+  const buttons=[];
+  // The list is rendered before its handlers are attached, so each pass binds
+  // the ids that were just rendered.
+  d.document.querySelectorAll=selector=>{
+    if(selector!=='[data-forget-device]') return [];
+    buttons.length=0;
+    for(const match of d.elements.get('pairDevices').innerHTML.matchAll(/data-forget-device="([^"]+)"/g)) {
+      const button=element('forget'); button.dataset.forgetDevice=match[1]; buttons.push(button);
+    }
+    return buttons;
+  };
+  d.transport.get=async name=>({success:true,ready:true,devices:name==='app/pairing'?listed:[]});
+  const posts=[];
+  d.transport.post=async(name,body)=>{posts.push({name,body});return {success:true};};
+  await d.context.loadPairing();
+  const body=d.elements.get('pairDevices').innerHTML;
+  assert.match(body,/我的手机 · 主力机 · personal · 已撤销/);
+  assert.match(body,/新设备 · 未分配 · personal · 旧方式连接/);
+  // A phone that registered without pairing has no credential to revoke.
+  assert.doesNotMatch(body,/data-revoke-device="legacy-1"/);
+  assert.deepEqual(buttons.map(button=>button.dataset.forgetDevice),['phone-old','legacy-1']);
+  d.context.window.confirm=()=>false;
+  await buttons[0].onclick();
+  assert.equal(posts.length,0);
+  d.context.window.confirm=()=>true;
+  listed=[];
+  await buttons[0].onclick();
+  assert.equal(posts.length,1);
+  assert.equal(posts[0].name,'app/pairing/forget');
+  assert.equal(posts[0].body.device_id,'phone-old');
+  assert.match(d.elements.get('pairDevices').innerHTML,/还没有登记任何设备/);
 });

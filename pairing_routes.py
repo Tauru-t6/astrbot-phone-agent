@@ -21,9 +21,14 @@ from .device_app import plugin_data_path
 class PairingMixin:
     def _init_pairing(self):
         path = plugin_data_path(self.config.get("app_state_path"), "phone_agent_app_state.json").with_name("phone_agent_pairing.json")
-        self._pairing = PairingStore(path)
+        self._pairing = PairingStore(path, device_limit=self._devices.MAX_DEVICES)
         self.device_app.token_lookup = self._pairing.credential
         self._devices.token_lookup = self._pairing.credential
+        # Once any phone has been paired, an unregistered backend must not
+        # queue Relay tasks without a target (see DeviceAppBackend.relay_enabled).
+        paired_deployment = lambda: bool(self._pairing.devices)
+        self.device_app.paired_deployment = paired_deployment
+        self._devices.paired_deployment = paired_deployment
         self._gateway = None
         self._gateway_start = None
         self._gateway_error = ""
@@ -85,6 +90,7 @@ class PairingMixin:
         return [
             ("/app/pairing", self._web_pairing, ["GET", "POST"], "One-time owner pairing", None),
             ("/app/pairing/revoke", self._web_pairing_revoke, ["POST"], "Revoke a paired device", None),
+            ("/app/pairing/forget", self._web_pairing_forget, ["POST"], "Remove a device and free its role", None),
             ("/app/diagnostics", self._web_diagnostics, ["GET"], "Device connection diagnostics", None),
         ]
 
@@ -147,7 +153,8 @@ class PairingMixin:
         if request.method == "GET":
             return jsonify({"success": True, "enabled": self._bool_config("enable_device_pairing", False),
                 "ready": bool(self._gateway and self._gateway.server), "error_code": self._gateway_error,
-                "public_url": str(self.config.get("pairing_public_url") or ""), "devices": self._pairing.public()})
+                "public_url": str(self.config.get("pairing_public_url") or ""),
+                "devices": self._pairing_devices_view()})
         if not self._enabled() or not self._web_write_allowed() or not self._bool_config("enable_device_pairing",False):
             return jsonify({"success": False, "error_code": "forbidden"}), 403
         if not self._gateway or not self._gateway.server:
@@ -188,19 +195,17 @@ class PairingMixin:
         except (ImportError,ValueError,OverflowError): pass
         return jsonify({"success": True, "pairing": code, "qr_image": svg})
 
-    async def _web_pairing_revoke(self):
-        if not self._routine_principal().get("admin") or not self._web_write_allowed():
-            return jsonify({"success": False, "error_code": "forbidden"}), 403
-        raw=await request.get_data()
-        try:payload=strict_json(raw) if len(raw)<=8192 else None
-        except ValueError:payload=None
-        device = payload.get("device_id") if isinstance(payload, dict) else ""
-        try: self._pairing.revoke(device)
-        except (TypeError, ValueError) as exc:
-            if str(exc) == "pairing_storage_invalid":
-                return jsonify({"success": False, "error_code": "storage_unavailable"}), 503
-            return jsonify({"success": False, "error_code": "unknown_device"}), 404
-        except OSError: return jsonify({"success": False, "error_code": "storage_unavailable"}), 503
+    def _pairing_devices_view(self):
+        """Paired devices with their role, then phones that registered without pairing."""
+        roles = {row["device_id"]: row for row in self._devices.public()}
+        paired = [{**row, "paired": True,
+                   **{key: roles.get(row["device_id"], {}).get(key) for key in ("role", "label", "online")}}
+                  for row in self._pairing.public()]
+        known = {row["device_id"] for row in paired}
+        return paired + [{**row, "paired": False} for row in roles.values() if row["device_id"] not in known]
+
+    def _retire_device_work(self, device: str) -> None:
+        """Cancel what a device still has pending: runs, approvals and grants."""
         for item in self._task_runs.runs(limit=50):
             run = self._task_runs.run(item["run_id"])
             if run.device_id == device and run.status in {"executing", "verifying", "waiting_approval"}:
@@ -214,6 +219,65 @@ class PairingMixin:
         for item in self._task_runs.grants():
             if item.get("device_id")==device:self._task_runs.revoke_grant(item["grant_id"])
         self._task_runs.save()
+
+    async def _web_pairing_forget(self):
+        """Remove a device for good so a replacement phone can take its role.
+
+        Revoking only invalidates a credential; the row then keeps holding its
+        role, and the personal slot cannot be given to another device id. A
+        reset or replaced phone registers under a new id, so it needs the old
+        row gone. Credentials are dropped first: a failure further on leaves a
+        revoked device behind, never a live one without a row.
+        """
+        if not self._routine_principal().get("admin") or not self._web_write_allowed():
+            return jsonify({"success": False, "error_code": "forbidden"}), 403
+        raw=await request.get_data()
+        try:payload=strict_json(raw) if len(raw)<=8192 else None
+        except ValueError:payload=None
+        device = payload.get("device_id") if isinstance(payload, dict) else ""
+        if not valid_device_id(device) or (device not in self._devices.rows and device not in self._pairing.devices):
+            return jsonify({"success": False, "error_code": "unknown_device"}), 404
+        self._retire_device_work(device)
+        try:
+            if device in self._pairing.devices:
+                self._pairing.revoke(device)
+            # In-flight commands on this transport must stop with device_changed
+            # rather than run on a phone that is being removed.
+            if self.device_app.binding()[0] == device:
+                self.device_app.unbind()
+            elif device in self._devices.backends:
+                self._devices.backends[device].unbind()
+            was_primary = self._devices.forget(device) if device in self._devices.rows else False
+            if device in self._pairing.devices:
+                self._pairing.forget(device)
+        except (TypeError, ValueError) as exc:
+            return jsonify({"success": False, "error_code": str(exc)}), 503 if str(exc) == "pairing_storage_invalid" else 409
+        except OSError: return jsonify({"success": False, "error_code": "storage_unavailable"}), 503
+        self._ui_busy_devices.discard(device)
+        try:
+            # An uploaded health snapshot belongs to the phone that sent it.
+            await asyncio.to_thread(self._health_connect.clear, device)
+            snapshot = "cleared"
+        except OSError:
+            snapshot = "kept"
+        self._audit("device_forgotten", device_id=device, was_primary=was_primary, health_snapshot=snapshot)
+        return jsonify({"success": True, "device_id": device, "was_primary": was_primary,
+                        "devices": self._pairing_devices_view()})
+
+    async def _web_pairing_revoke(self):
+        if not self._routine_principal().get("admin") or not self._web_write_allowed():
+            return jsonify({"success": False, "error_code": "forbidden"}), 403
+        raw=await request.get_data()
+        try:payload=strict_json(raw) if len(raw)<=8192 else None
+        except ValueError:payload=None
+        device = payload.get("device_id") if isinstance(payload, dict) else ""
+        try: self._pairing.revoke(device)
+        except (TypeError, ValueError) as exc:
+            if str(exc) == "pairing_storage_invalid":
+                return jsonify({"success": False, "error_code": "storage_unavailable"}), 503
+            return jsonify({"success": False, "error_code": "unknown_device"}), 404
+        except OSError: return jsonify({"success": False, "error_code": "storage_unavailable"}), 503
+        self._retire_device_work(device)
         return jsonify({"success": True, "device_id": device, "revoked": True})
 
     async def _web_diagnostics(self):
@@ -234,5 +298,15 @@ class PairingMixin:
             {"id": "shizuku", "status": "ok" if status.get("shizuku_ready") is True else "warning", "message": "Shizuku 已就绪" if status.get("shizuku_ready") is True else "请在执行设备启动并授权 Shizuku"},
             {"id": "credential", "status": "error" if paired and not secret else "ok", "message": "设备凭据已撤销" if paired and not secret else "设备专用凭据" if paired else "传统连接凭据"},
         ]
-        return jsonify({"success": True, "device_id": device, "checks": checks, "heartbeat_age_seconds": age,
+        verified = None
+        if request.args.get("probe_direct") == "true":
+            verified = False
+            binding = backend.binding()
+            if self._enabled() and binding[0] == device and (not paired or secret):
+                probe = await asyncio.to_thread(backend.health, expected_device_id=device)
+                verified = probe.get("available") is True and binding == backend.binding()
+            checks.append({"id": "direct", "status": "ok" if verified else "warning",
+                           "message": "服务器已回连本机" if verified else "未确认直连到本机"})
+        return jsonify({"success": True, "device_id": device, "direct_verified": verified,
+                        "checks": checks, "heartbeat_age_seconds": age,
                         "app_version": (backend.registration() or {}).get("app_version", ""), "role": self._devices.role(device)})

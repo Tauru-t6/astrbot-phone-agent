@@ -29,8 +29,10 @@ from astrbot.api import logger
 
 try:
     from .http_transport import open_http
+    from .storage import write_json_atomic
 except ImportError:  # pragma: no cover - direct-module test harness
     from http_transport import open_http
+    from storage import write_json_atomic
 
 
 COMMAND_SCHEMA_VERSION = 1
@@ -224,17 +226,7 @@ class DeviceAppBackend:
         return plugin_data_path(self._config.get("app_state_path"), "phone_agent_app_state.json")
 
     def _save_timeline(self, items: list[dict[str, Any]]) -> None:
-        path = self._timeline_path()
-        path.parent.mkdir(parents=True, exist_ok=True)
-        temporary = path.with_name(path.name + "." + uuid.uuid4().hex + ".tmp")
-        try:
-            with temporary.open("w", encoding="utf-8") as handle:
-                json.dump({"version": 1, "timeline": items}, handle, ensure_ascii=False, allow_nan=False)
-                handle.flush()
-                os.fsync(handle.fileno())
-            os.replace(temporary, path)
-        finally:
-            temporary.unlink(missing_ok=True)
+        write_json_atomic(self._timeline_path(), {"version": 1, "timeline": items})
 
     def _load_timeline(self) -> None:
         try:
@@ -292,10 +284,17 @@ class DeviceAppBackend:
 
     def relay_enabled(self) -> bool:
         lookup = getattr(self, "token_lookup", None)
-        if lookup is not None and lookup(self.binding()[0])[0]:
-            # Paired credentials are per-device. The legacy Relay still uses a
-            # deployment-wide secret, so it is not provisioned to paired Apps.
-            return False
+        if lookup is not None:
+            current = self.binding()[0]
+            if lookup(current)[0]:
+                # Paired credentials are per-device. The legacy Relay still uses a
+                # deployment-wide secret, so it is not provisioned to paired Apps.
+                return False
+            if not current and getattr(self, "paired_deployment", None) and self.paired_deployment():
+                # Nothing is registered and this deployment pairs its phones. A
+                # Relay task without a target could then be claimed by any of
+                # them, so the phone has to register again before commands run.
+                return False
         return bool(self.relay_url() and self.relay_token())
 
     def direct_urls(self) -> list[str]:
@@ -377,17 +376,21 @@ class DeviceAppBackend:
                 "token_fingerprint": token_fingerprint,
                 "registered_at": time.time(),
             }
-        self._audit(
-            "device_app_registered",
-            device_id=device_id,
-            base_url=base_url,
-            app_version=app_version,
-        )
+        # The App re-announces its address every minute. Only a registration
+        # that changes something is worth an audit line.
+        if rebind:
+            self._audit(
+                "device_app_registered",
+                device_id=device_id,
+                base_url=base_url,
+                app_version=app_version,
+            )
         return {
             "success": True,
             "device_id": device_id,
             "schema_version": COMMAND_SCHEMA_VERSION,
             "accepted_actions": sorted(COMMAND_ACTIONS),
+            "rebind": rebind,
         }
 
     def registration(self) -> dict[str, Any] | None:
@@ -402,6 +405,20 @@ class DeviceAppBackend:
     def binding(self) -> tuple[str, int]:
         with self._lock:
             return (self._registration or {}).get("device_id", ""), self._registration_generation
+
+    def unbind(self) -> None:
+        """Forget the registered device so another one can take this backend over.
+
+        Used when a device is removed for good. The generation bump makes every
+        command that still holds the old binding answer ``device_changed``.
+        """
+        with self._lock:
+            self._registration = None
+            self._registration_generation += 1
+            self._last_status = None
+            self._status_history = []
+            self._active_url = ""
+            self._recent_results = []
 
     @staticmethod
     def _device_changed(envelope: dict[str, Any]) -> dict[str, Any]:
@@ -552,7 +569,7 @@ class DeviceAppBackend:
             return {"success": False, "error_code": "connection_failed",
                     "error": f"device connection failed: {str(exc)[:180]}"}
 
-    def health(self) -> dict[str, Any]:
+    def health(self, *, expected_device_id: str = "") -> dict[str, Any]:
         registration = self.registration()
         urls = self.direct_urls()
         if not urls:
@@ -565,6 +582,9 @@ class DeviceAppBackend:
             if remaining <= 0:
                 break
             result = self._http_json(candidate + "/health", self.shared_token(), timeout=min(_HEALTH_TIMEOUT_SECONDS, remaining))
+            if expected_device_id and (result.get("success") is not True or result.get("device_id") != expected_device_id):
+                result = {"success": False, "error": "device identity not confirmed"}
+                continue
             if result.get("success"):
                 active_url = candidate
                 break
@@ -761,10 +781,20 @@ class DeviceAppBackend:
             "deadline": int(self.command_timeout()),
         }
 
+    # A human already approved these through a task proposal, so the phone
+    # must not ask a second time. Nothing else may skip its confirmation.
+    APPROVED_WITHOUT_CONFIRMATION = frozenset({"suspend_app", "unsuspend_app"})
+
     def execute(self, action: str, args: dict[str, Any] | None = None,
                 timeout: float | None = None, *, expected_binding: tuple[str, int] | None = None,
-                dispatch_allowed=None) -> dict[str, Any]:
-        """Run one command: direct first, relay as fallback."""
+                dispatch_allowed=None, human_approved: bool = False) -> dict[str, Any]:
+        """Run one command: direct first, relay as fallback.
+
+        ``human_approved`` is set only by the executor for a step whose task
+        proposal a user approved. It lifts the phone's own confirmation for
+        the two policy actions; every other dangerous action still asks.
+        """
+        preapproved = human_approved and action in self.APPROVED_WITHOUT_CONFIRMATION
         try:
             envelope = self.build_envelope(action, args)
         except ValueError as exc:
@@ -777,6 +807,10 @@ class DeviceAppBackend:
                 return {"success": False, "error_code": "device_revoked", "action": action}
         if target_device:
             envelope["target_device_id"] = target_device
+        if preapproved:
+            # An explicit field, never merely dangerous=false: the phone must
+            # be able to tell this apart from a command that carries no flag.
+            envelope["human_approved"] = True
         # Callers that cannot wait (task verification) pass a tighter budget.
         try:
             timeout = self.command_timeout() if timeout is None else float(timeout)
@@ -795,6 +829,8 @@ class DeviceAppBackend:
         options = {"dispatch_allowed": dispatch_allowed} if dispatch_allowed is not None else {}
         direct = (self._direct_command(envelope, timeout, expected_binding=expected_binding, **options)
                   if expected_binding is not None else self._direct_command(envelope, timeout, **options))
+        if preapproved:
+            self._audit("device_command_preapproved", action=action, command_id=envelope["command_id"])
         if direct.get("command_id") or direct.get("success") or not self.relay_enabled():
             self._audit("device_command", action=action, command_id=envelope["command_id"], backend="direct", success=bool(direct.get("success")), error=_text(direct.get("error"), 160))
             direct["backend"] = "direct"

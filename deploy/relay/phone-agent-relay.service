@@ -4,18 +4,21 @@ After=network.target
 
 [Service]
 Type=simple
-Environment=RELAY_TOKEN=__RELAY_TOKEN__
+DynamicUser=yes
+StateDirectory=phone-agent-relay
+StateDirectoryMode=0700
+UMask=0077
+EnvironmentFile=/etc/phone-agent-relay.env
 Environment=RELAY_HOST=127.0.0.1
 Environment=RELAY_PORT=8791
-Environment=RELAY_STATE=/home/tauru/data/phone_agent_relay_state.json
-ExecStart=/usr/bin/python3 /home/tauru/phone-agent-relay/relay_server.py
+Environment=RELAY_STATE=/var/lib/phone-agent-relay/relay_state.json
+ExecStart=/usr/bin/python3 /opt/phone-agent-relay/relay_server.py
 Restart=on-failure
 RestartSec=5
 # Hardening
 NoNewPrivileges=true
 PrivateTmp=true
 ProtectSystem=strict
-ReadWritePaths=/home/tauru/data
 
 [Install]
 WantedBy=multi-user.target

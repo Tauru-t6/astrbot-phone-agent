@@ -25,6 +25,21 @@ def _clean(value: Any, limit: int = 800) -> str:
     return " ".join(str(value or "").split())[:limit]
 
 
+def _write_state(path: Path, payload: dict[str, Any]) -> None:
+    # Companion is installed independently of the phone plugin.
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_name(path.name + "." + uuid.uuid4().hex + ".tmp")
+    descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
+            json.dump(payload, handle, ensure_ascii=False, allow_nan=False)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temporary, path)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
 class PhoneCompanionContext(Star):
     """Optional server-local bridge; it never changes the public phone plugin."""
 
@@ -303,13 +318,13 @@ class PhoneCompanionContext(Star):
             self._return_reserved_slot(item)
             self._save_decision_budget()
 
-    async def _mark_delivered(self, reservation_id: str) -> None:
-        """A host adapter confirmed delivery: the reservation becomes a send."""
+    async def _mark_delivered(self, reservation_id: str, *, confirmed: bool = True) -> None:
+        """An unconfirmed delivery still consumes a slot to avoid duplicate sends."""
         async with self._decision_lock:
             item = self._reservations.get(reservation_id)
             if item is None or item.get("status") not in {"reserved", "generated"}:
                 return
-            item["status"] = "delivered"
+            item["status"] = "delivered" if confirmed else "unknown"
             self._save_decision_budget()
 
     # ---------- care status for the app (P1-D) ----------
@@ -341,7 +356,6 @@ class PhoneCompanionContext(Star):
         now = datetime.now()
         payload: dict[str, Any] = {
             "version": self.CARE_STATUS_VERSION,
-            "updated_at": time.time(),
             "bridge_enabled": self._enabled(),
             "bridge": dict(self._bridge_status),
             "autonomy_enabled": self._autonomous_enabled(),
@@ -366,19 +380,16 @@ class PhoneCompanionContext(Star):
                 "last_eval_at": last_eval.isoformat(timespec="minutes") if last_eval else "",
                 "recent": list(self._care_recent.get(uid, [])),
             }
-        temporary = path.with_name(path.name + "." + uuid.uuid4().hex + ".tmp")
+        state_key = (path, json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")))
+        if state_key == getattr(self, "_published_care_state", None) and path.is_file():
+            return
+        payload["updated_at"] = time.time()
         try:
-            path.parent.mkdir(parents=True, exist_ok=True)
-            with temporary.open("w", encoding="utf-8") as handle:
-                json.dump(payload, handle, ensure_ascii=False, indent=2)
-                handle.flush()
-                os.fsync(handle.fileno())
-            os.replace(temporary, path)
+            _write_state(path, payload)
+            self._published_care_state = state_key
         except Exception as exc:
             # The snapshot is diagnostics only; never fail a decision over it.
-            logger.warning("[PhoneCompanionContext] care status write failed: %s", exc)
-        finally:
-            temporary.unlink(missing_ok=True)
+            logger.warning("[PhoneCompanionContext] care status write failed (%s)", type(exc).__name__)
 
     def _companion_name(self) -> str:
         target = self._target
@@ -388,7 +399,7 @@ class PhoneCompanionContext(Star):
                 return value
         return self._pet_name() or "companion"
 
-    async def _deliver(self, umo: str, text: str) -> bool:
+    async def _deliver(self, umo: str, text: str) -> bool | None:
         """Send the decided message ourselves.
 
         The host path delivers whatever the generation function returns, but the
@@ -410,10 +421,14 @@ class PhoneCompanionContext(Star):
         except Exception:  # pragma: no cover - older host without message components
             payload = text
         try:
-            if await sender(umo, payload) is False:
-                return False
-        except Exception as exc:
-            logger.warning("[PhoneCompanionContext] care delivery failed: %s", _clean(exc, 160))
+            outcome = await asyncio.wait_for(sender(umo, payload), timeout=20)
+            if outcome is False or outcome is None:
+                return outcome
+        except asyncio.TimeoutError:
+            logger.warning("[PhoneCompanionContext] care delivery timed out")
+            return None
+        except Exception:
+            logger.warning("[PhoneCompanionContext] care delivery failed")
             return False
         logger.info("[PhoneCompanionContext] care delivery completed")
         return True
@@ -447,17 +462,23 @@ class PhoneCompanionContext(Star):
             else:
                 text = await self._wrapped(user, self._companion_name(), "care_tick", _care_receipt=receipt)
         except Exception as exc:
-            logger.warning("[PhoneCompanionContext] care tick failed: %s", _clean(exc, 180))
-            self._record_care_outcome(user_id, "failed", "scheduler_error", _clean(exc, 120))
-            return {"evaluated": False, "reason": "error", "error": _clean(exc, 120)}
+            error_type = type(exc).__name__[:80]
+            logger.warning("[PhoneCompanionContext] care tick failed (%s)", error_type)
+            self._record_care_outcome(user_id, "failed", "scheduler_error", error_type)
+            return {"evaluated": False, "reason": "error", "error": error_type}
         delivered = False
         if text and not preview:
-            delivered = await self._deliver(umo, text)
+            delivery = await self._deliver(umo, text)
+            delivered = delivery is True
             reservation_id = receipt.get("reservation_id")
             if delivered:
                 if reservation_id:
                     await self._mark_delivered(reservation_id)
                 self._record_care_outcome(user_id, "sent", "delivered", _clean(text, 80))
+            elif delivery is None:
+                if reservation_id:
+                    await self._mark_delivered(reservation_id, confirmed=False)
+                self._record_care_outcome(user_id, "unknown", "delivery_unconfirmed")
             else:
                 if reservation_id:
                     await self._mark_delivery_failed(reservation_id, "deliver_failed")
@@ -485,11 +506,13 @@ class PhoneCompanionContext(Star):
         not be written, because an unwritable budget bounds nothing.
         """
         path = self._decision_budget_path()
-        temporary = path.with_name(path.name + "." + uuid.uuid4().hex + ".tmp")
         try:
-            path.parent.mkdir(parents=True, exist_ok=True)
             users: dict[str, Any] = {}
+            retired = set()
             for uid in sorted(set(self._decision_day) | set(self._decision_count) | set(self._decision_eval_count)):
+                reservations = self._reservations_for(uid)
+                completed = [item["id"] for item in reservations if item["status"] not in {"reserved", "generated"}]
+                retired.update(completed[:-20])
                 users[uid] = {
                     "day": self._decision_day.get(uid, ""),
                     "sent_count": self._decision_count.get(uid, 0),
@@ -506,21 +529,17 @@ class PhoneCompanionContext(Star):
                             "expires_at": item.get("expires_at", 0),
                             "released_reason": item.get("released_reason", ""),
                         }
-                        for item in self._reservations_for(uid)[-20:]
+                        for item in reservations if item["id"] not in retired
                     ],
                 }
             payload = {"version": 2, "users": users}
-            with temporary.open("w", encoding="utf-8") as handle:
-                json.dump(payload, handle, ensure_ascii=False, indent=2)
-                handle.flush()
-                os.fsync(handle.fileno())
-            os.replace(temporary, path)
+            _write_state(path, payload)
+            for reservation_id in retired:
+                self._reservations.pop(reservation_id, None)
             return True
         except Exception as exc:
-            logger.warning("[PhoneCompanionContext] decision budget save failed: %s", exc)
+            logger.warning("[PhoneCompanionContext] decision budget save failed (%s)", type(exc).__name__)
             return False
-        finally:
-            temporary.unlink(missing_ok=True)
 
     def _load_decision_budget(self) -> None:
         try:
@@ -835,6 +854,7 @@ class PhoneCompanionContext(Star):
             "reason": reason,
             "restored": restored,
         }
+        self._publish_care_status()
         if restored:
             logger.info("[PhoneCompanionContext] bridge uninstalled (%s)", reason)
 

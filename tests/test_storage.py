@@ -1,5 +1,6 @@
 """Persistence failures must preserve the last committed state."""
 import json
+import os
 import sys
 import tempfile
 import unittest
@@ -30,6 +31,14 @@ class StorageTests(unittest.TestCase):
             write_json_atomic(self.path, {"value": float("nan")})
         self.assertEqual(json.loads(self.path.read_text()), {"value": "original"})
         self.assertEqual(list(self.path.parent.glob("*.tmp")), [])
+
+    @unittest.skipUnless(os.name == 'posix', 'Unix file modes')
+    def test_private_permissions_on_create_and_replacement(self):
+        write_json_atomic(self.path, {"value": "personal"})
+        self.assertEqual(self.path.stat().st_mode & 0o777, 0o600)
+        self.path.chmod(0o644)
+        write_json_atomic(self.path, {"value": "updated"})
+        self.assertEqual(self.path.stat().st_mode & 0o777, 0o600)
 
     def test_tail_handles_unicode_corruption_and_no_final_newline(self):
         self.path.write_bytes(b"broken\n" + json.dumps({"text": "中文"}, ensure_ascii=False).encode() + b'\n[]\n{"id":2}')

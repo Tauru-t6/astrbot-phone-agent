@@ -206,22 +206,72 @@ class RoutineTests(unittest.IsolatedAsyncioTestCase):
         response = await self.client.post("/app/task/resume", json={"run_id": source.run_id})
         self.assertEqual((await response.get_json())["error_code"], "device_changed")
 
-    async def test_scheduler_reserves_before_launch_and_revocation_stops_live_run(self):
+    async def due_schedule(self):
         template = await self.save(); now = time.time(); minute = int(now // 60) * 60
         local_minute = time.strftime("%H:%M", time.gmtime(minute))
         row = self.host._task_library.save_schedule(self.schedule_body(template, daily_times=[local_minute],
             quiet_start="", quiet_end="", expires_at=now + 86400), SUBJECT,
             role="bot", role_revision=1, now=minute-60)
         self.host._devices.backend(DEVICE).status["reported_at"] = minute
-        await self.host._routine_tick(now=minute+2)
+        return row["schedule_id"], minute + 2
+
+    async def test_explicit_rejection_refunds_quota_without_replaying_the_slot(self):
+        schedule_id, now = await self.due_schedule()
+        self.host._launch_ui_task = AsyncMock(return_value=({}, 409))
+        await self.host._routine_tick(now)
+        await self.host._routine_tick(now + 1)
+        self.host._launch_ui_task.assert_awaited_once()
+        row = self.host._task_library.schedules[schedule_id]
+        self.assertEqual((row["used_runs"], row["model_calls_reserved"], row["daily_counts"]), (0, 0, {}))
+        self.assertEqual(row["last_status"], "skipped")
+
+    async def test_uncertain_launch_keeps_budget_and_releases_claim(self):
+        schedule_id, now = await self.due_schedule()
+        self.host._launch_ui_task = AsyncMock(side_effect=RuntimeError("unknown"))
+        await self.host._routine_tick(now)
+        row = self.host._task_library.schedules[schedule_id]
+        self.assertEqual((row["used_runs"], row["model_calls_reserved"]), (1, 8))
+        self.assertEqual(next(iter(self.host._task_library.claims.values()))["status"], "interrupted")
+
+    async def test_cancelled_launch_finishes_claim_and_propagates_cancellation(self):
+        schedule_id, now = await self.due_schedule()
+        other = "second-bot"
+        self.host._devices.roles[other] = "bot"
+        self.host._devices.revisions[other] = 1
+        self.host._devices.backends[other] = Backend(other)
+        self.host._devices.backends[other].status["reported_at"] = now
+        template = await self.save()
+        second = self.host._task_library.save_schedule(self.schedule_body(template, device_id=other,
+            daily_times=[time.strftime("%H:%M", time.gmtime(now))], quiet_start="", quiet_end=""),
+            SUBJECT, role="bot", role_revision=1, now=now-60)
+        self.host._launch_ui_task = AsyncMock(side_effect=asyncio.CancelledError())
+        with self.assertRaises(asyncio.CancelledError):
+            await self.host._routine_tick(now)
+        row = self.host._task_library.schedules[schedule_id]
+        self.assertEqual((row["last_status"], row["used_runs"]), ("interrupted", 1))
+        unstarted = self.host._task_library.schedules[second["schedule_id"]]
+        self.assertEqual((unstarted["last_status"], unstarted["used_runs"]), ("skipped", 0))
+
+    async def test_audit_failure_after_launch_does_not_cancel_a_live_run(self):
+        schedule_id, now = await self.due_schedule()
+        self.host._audit = Mock(side_effect=OSError("disk"))
+        await self.host._routine_tick(now)
+        run, _ = self.host.launched[0]
+        self.assertFalse(run.cancel_requested)
+        self.assertEqual(self.host._task_library.schedules[schedule_id]["used_runs"], 1)
+        self.assertIs(self.host._routine_run_allowed(run), True)
+
+    async def test_scheduler_reserves_before_launch_and_revocation_stops_live_run(self):
+        schedule_id, now = await self.due_schedule()
+        await self.host._routine_tick(now)
         self.assertEqual(len(self.host.launched), 1)
         run, _ = self.host.launched[0]
         claim = self.host._task_library.claims[run.summary["routine_claim_id"]]
         self.assertEqual(claim["status"], "started")
         self.assertEqual(run.summary["routine_model_limit"], 8)
-        self.assertEqual(self.host._task_library.schedules[row["schedule_id"]]["model_calls_reserved"], 8)
+        self.assertEqual(self.host._task_library.schedules[schedule_id]["model_calls_reserved"], 8)
         self.assertIs(self.host._routine_run_allowed(run), True)
-        self.host._task_library.disable_schedule(row["schedule_id"], SUBJECT)
+        self.host._task_library.disable_schedule(schedule_id, SUBJECT)
         self.assertEqual(self.host._routine_run_allowed(run), "schedule_revoked")
         self.host.context.send_message.assert_not_called()
 
@@ -278,7 +328,9 @@ class RoutineTests(unittest.IsolatedAsyncioTestCase):
         with patch.object(self.host._task_library, "_commit", side_effect=OSError("disk")):
             await self.host._routine_run_finished(run)
         self.host.context.send_message.assert_not_called()
+        self.host.context.send_message.return_value = None
         await self.host._routine_run_finished(run)
+        self.assertEqual(self.host.audit[-1][0], "task_schedule_notification_failed")
         self.host.context.send_message.assert_awaited_once()
         session, chain = self.host.context.send_message.await_args.args
         self.assertEqual(session, "synthetic:FriendMessage:owner")

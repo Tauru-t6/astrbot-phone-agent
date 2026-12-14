@@ -90,9 +90,13 @@ class CareSchedulerMixin:
             if not self._autonomy_enabled() or target["user_id"] not in self._allowed_users():
                 return
             try:
-                result = await provider.evaluate_care(target["user_id"], target["umo"], "owner")
-            except Exception as exc:
-                logger.warning("phone agent autonomy tick failed: %s", _text(exc, 160))
+                result = await asyncio.wait_for(
+                    provider.evaluate_care(target["user_id"], target["umo"], "owner"), timeout=90)
+            except asyncio.TimeoutError:
+                logger.warning("phone agent autonomy tick exceeded its time limit")
+                continue
+            except Exception:
+                logger.warning("phone agent autonomy tick failed")
                 continue
             if result.get("evaluated"):
                 logger.info(
@@ -109,7 +113,7 @@ class CareSchedulerMixin:
                 except asyncio.CancelledError:
                     raise
                 except Exception as exc:
-                    logger.warning("phone agent autonomy tick failed: %s", _text(exc, 200))
+                    logger.warning("phone agent autonomy tick failed (%s)", type(exc).__name__)
         except asyncio.CancelledError:
             return
 

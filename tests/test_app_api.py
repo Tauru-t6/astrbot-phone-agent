@@ -557,6 +557,50 @@ class AppApiTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(response.status_code, 200, await response.get_data(as_text=True))
         return self.plugin._devices.backend(device_id)
 
+    def audit_operations(self):
+        path = Path(self.config["audit_log_path"])
+        if not path.exists():
+            return []
+        return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
+
+    async def test_repeated_registration_and_unchanged_heartbeats_are_audited_once(self):
+        # The App re-registers every minute and heartbeats every 45 seconds.
+        # Logging each one buried the real audit and grew the file without bound.
+        payload = {"device_id": "dev-1", "device_kind": "personal",
+                   "base_url": "http://dev-1:8260", "app_version": "0.6.0"}
+        await self.post("/device/register", payload)
+        await self.post("/device/register", payload)
+        heartbeat = {"device_id": "dev-1", "foreground_package": "com.example.video", "screen_interactive": True}
+        for _ in range(3):
+            response = await self.post("/device/status", heartbeat)
+            self.assertEqual(response.status_code, 200, await response.get_data(as_text=True))
+        self.assertEqual([record["operation"] for record in self.audit_operations()],
+                         ["device_app_registered", "device_register", "device_status_received"])
+        # A changed address and a changed foreground app are real events.
+        await self.post("/device/register", {**payload, "base_url": "http://dev-1:8261"})
+        await self.post("/device/status", {**heartbeat, "foreground_package": "com.example.other"})
+        self.assertEqual([record["operation"] for record in self.audit_operations()][3:],
+                         ["device_app_registered", "device_register", "device_status_received"])
+        # A refused registration is always logged.
+        await self.post("/device/register", {"device_id": "bad id", "device_kind": "personal"})
+        self.assertEqual(self.audit_operations()[-1]["operation"], "device_register")
+        self.assertFalse(self.audit_operations()[-1]["success"])
+
+    async def test_audit_log_rolls_over_and_keeps_one_previous_file(self):
+        with patch.object(module, "AUDIT_MAX_BYTES", 400):
+            for index in range(41):
+                self.plugin._audit("synthetic", index=index, text="x" * 40)
+        path = Path(self.config["audit_log_path"])
+        rolled = path.with_name(path.name + ".1")
+
+        def indexes(file):
+            return [json.loads(line)["index"] for line in file.read_text(encoding="utf-8").splitlines() if line.strip()]
+
+        live, previous = indexes(path), indexes(rolled)
+        self.assertEqual(live[-1], 40)
+        self.assertTrue(previous and max(previous) < min(live))
+        self.assertLessEqual(rolled.stat().st_size, 500)
+
     async def test_propose_waits_for_a_human(self):
         await self._register()
         self.config["task_execute_allowed_actions"] = "suspend_app,unsuspend_app"
@@ -575,7 +619,7 @@ class AppApiTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_reject_cancels_the_run(self):
         await self._register()
-        proposed = await (await self.post("/app/task/propose", {"goal": "回到桌面"})).get_json()
+        proposed = await (await self.post("/app/task/propose", {"goal": "暂停抖音"})).get_json()
         approval_id = proposed["approval"]["approval_id"]
         response = await self.post("/app/task/reject", {"approval_id": approval_id, "reason": "不要"})
         self.assertEqual(response.status_code, 200)
@@ -585,8 +629,11 @@ class AppApiTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(run.status, "cancelled")
 
     async def test_approve_issues_a_grant_and_runs_once(self):
+        # The proposal belongs to a user on the allowlist; an empty allowlist
+        # authorizes nobody, so it could never be approved.
         await self._register()
-        self.config.update(task_execute_allowed_actions="suspend_app,unsuspend_app",
+        self.config.update(allowed_user_ids="owner",
+                           task_execute_allowed_actions="suspend_app,unsuspend_app",
                            app_aliases_json=json.dumps({"抖音": "com.ss.android.ugc.aweme"}))
         proposed = await (await self.post("/app/task/propose", {"goal": "暂停抖音"})).get_json()
         approval_id = proposed["approval"]["approval_id"]
@@ -600,11 +647,19 @@ class AppApiTests(unittest.IsolatedAsyncioTestCase):
             again = await self.post("/app/task/approve", {"approval_id": approval_id})
             self.assertEqual(again.status_code, 409)
             self.assertEqual(execute.await_count, 1)
+            # Consent given earlier does not outlive the user's authorization.
+            second = await (await self.post("/app/task/propose", {"goal": "暂停抖音"})).get_json()
+            self.config["allowed_user_ids"] = "someone-else"
+            removed = await self.post("/app/task/approve", {"approval_id": second["approval"]["approval_id"]})
+            self.assertEqual(removed.status_code, 403)
+            self.assertEqual((await removed.get_json())["error_code"], "authorization_changed")
+            self.assertEqual(execute.await_count, 1)
     # -- chat-side approval
 
     async def test_chat_approval_runs_the_pending_task(self):
         await self._register()
-        self.config.update(task_execute_allowed_actions="suspend_app,unsuspend_app",
+        self.config.update(allowed_user_ids="owner",
+                           task_execute_allowed_actions="suspend_app,unsuspend_app",
                            app_aliases_json=json.dumps({"抖音": "com.ss.android.ugc.aweme"}))
         await self.post("/app/task/propose", {"goal": "暂停抖音"})
         approval = next(iter(self.plugin._task_runs._approvals.values()))
@@ -617,25 +672,73 @@ class AppApiTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_chat_noise_is_not_an_approval(self):
         await self._register()
-        await self.post("/app/task/propose", {"goal": "回到桌面"})
+        await self.post("/app/task/propose", {"goal": "暂停抖音"})
         approval = next(iter(self.plugin._task_runs._approvals.values()))
         reply = await self.plugin._chat_task_decision(approval.subject, "今天天气不错")
         self.assertIsNone(reply)
         self.assertEqual(approval.status, "pending")
 
+    async def test_a_goal_the_personal_phone_cannot_run_creates_no_proposal(self):
+        """Going home or opening an app is a UI task on the Bot phone.
+
+        Such a proposal used to be created and then always refused when the
+        user approved it.
+        """
+        await self._register()
+        self.config["enable_task_execute"] = True
+        for goal in ("回到桌面", "打开哔哩哔哩"):
+            with self.subTest(goal=goal):
+                response = await self.post("/app/task/propose", {"goal": goal})
+                self.assertEqual(response.status_code, 409)
+                self.assertIn((await response.get_json())["error_code"],
+                              {"personal_action_not_allowed", "nothing_to_approve"})
+        self.assertEqual(self.plugin._task_runs.approvals(), [])
+        self.assertNotIn("running", [row["status"] for row in self.plugin._task_runs.runs()],
+                         "a refused goal must not stay listed as running")
+
+    async def test_an_invalid_ttl_does_not_leave_a_run_running(self):
+        await self._register()
+        response = await self.post("/app/task/propose", {"goal": "暂停抖音", "ttl_seconds": "later"})
+        self.assertEqual(response.status_code, 400)
+        self.assertNotIn("running", [row["status"] for row in self.plugin._task_runs.runs()])
+
+    async def test_a_proposal_made_while_offline_can_be_approved_once_the_phone_is_back(self):
+        self.config["enable_task_execute"] = True
+        self.config.update(allowed_user_ids="owner", enable_policy_tools=True,
+                           task_execute_allowed_actions="suspend_app,unsuspend_app",
+                           app_aliases_json=json.dumps({"抖音": "com.ss.android.ugc.aweme"}))
+        # The tool lets the user ask while the phone is offline.
+        event = types.SimpleNamespace(get_sender_id=lambda: "owner",
+            unified_msg_origin="synthetic:FriendMessage:owner")
+        asked = json.loads(await self.plugin.phone_app_policy(event, action="disable", package="抖音"))
+        self.assertTrue(asked["awaiting_approval"], asked)
+        await self._register()
+        approval = self.plugin._task_runs.approval(asked["approval_id"])
+        with patch.object(self.plugin._task_executor, "execute", new=AsyncMock(side_effect=lambda run, **kw: run)) as execute:
+            # Before the fix this was refused with device_changed: the proposal
+            # had recorded role revision 0 and the phone came back as 1.
+            reply = await self.plugin._chat_task_decision("owner", "批准")
+            execute.assert_awaited_once()
+        self.assertNotIn("device_changed", reply)
+        self.assertEqual(approval.status, "approved")
+        self.assertEqual(self.plugin._task_runs.run(approval.run_id).device_id, "dev-1")
+
     async def test_llm_plan_stays_pending_until_approval(self):
         await self._register()
-        self.config.update(enable_llm_task_planner=True, task_execute_allowed_actions="open_app,home")
+        self.config.update(enable_llm_task_planner=True, task_execute_allowed_actions="suspend_app,unsuspend_app",
+                           app_aliases_json=json.dumps({"抖音": "com.ss.android.ugc.aweme", "快手": "com.kuaishou.nebula"}))
         provider = types.SimpleNamespace(text_chat=AsyncMock(return_value=types.SimpleNamespace(
-            completion_text=json.dumps({"status": "ready", "steps": [{"action": "open_app", "args": {"package": "tv.danmaku.bili"}}, {"action": "home"}]}))))
+            completion_text=json.dumps({"status": "ready", "steps": [
+                {"action": "suspend_app", "args": {"package": "com.ss.android.ugc.aweme"}},
+                {"action": "suspend_app", "args": {"package": "com.kuaishou.nebula"}}]}))))
         self.plugin.context.get_using_provider = lambda **kw: provider
         with patch.object(self.plugin._task_executor, "execute", new=AsyncMock()) as execute:
-            response = await self.post("/app/task/propose", {"goal": "打开哔哩哔哩然后回桌面"})
+            response = await self.post("/app/task/propose", {"goal": "暂停抖音和快手"})
             data = await response.get_json()
             self.assertEqual(response.status_code, 200, data)
             self.assertEqual(data["run"]["status"], "waiting_approval")
-            self.assertEqual(set(data["approval"]["actions"]), {"open_app", "home"})
-            self.assertEqual([s["action"] for s in data["run"]["steps"]], ["observe", "open_app", "home"])
+            self.assertEqual(set(data["approval"]["actions"]), {"suspend_app"})
+            self.assertEqual([s["action"] for s in data["run"]["steps"]], ["observe", "suspend_app", "suspend_app"])
             self.assertEqual(data["run"]["summary"]["planning"]["source"], "llm")
             execute.assert_not_awaited()
 
@@ -669,19 +772,17 @@ class AppApiTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_multistep_approval_counts_repeated_actions(self):
         await self._register()
-        self.config.update(enable_llm_task_planner=True, task_execute_allowed_actions="open_app,home")
-
-    async def _approve_multistep(self, via_chat):
-        self.config.update(enable_llm_task_planner=True, task_execute_allowed_actions="open_app,home")
-        rows=[{"action":"open_app","args":{"package":"tv.danmaku.bili"}}, {"action":"home"}, {"action":"open_app","args":{"package":"tv.danmaku.bili"}}]
+        self.config.update(enable_llm_task_planner=True, allowed_user_ids="owner",
+                           task_execute_allowed_actions="suspend_app,unsuspend_app")
+        rows=[{"action":"suspend_app","args":{"package":"tv.danmaku.bili"}}, {"action":"unsuspend_app","args":{"package":"tv.danmaku.bili"}},
+              {"action":"suspend_app","args":{"package":"tv.danmaku.bili"}}]
         self.plugin.context.get_using_provider = lambda **kw: types.SimpleNamespace(text_chat=AsyncMock(return_value=types.SimpleNamespace(
             completion_text=json.dumps({"status":"ready","steps":rows}))))
-        with patch.object(self.plugin, "_legacy_task_blocked", return_value=""):
-            for via_chat in (False, True):
-                await self._approve_multistep(via_chat)
+        for via_chat in (False, True):
+            await self._approve_multistep(via_chat)
 
     async def _approve_multistep(self, via_chat):
-        proposed = await (await self.post("/app/task/propose", {"goal": "打开哔哩哔哩回桌面再打开"})).get_json()
+        proposed = await (await self.post("/app/task/propose", {"goal": "暂停哔哩哔哩再恢复再暂停"})).get_json()
         with patch.object(self.plugin._task_executor, "execute", new=AsyncMock(side_effect=lambda run, **kw: run)) as execute:
             if via_chat:
                 await self.plugin._chat_task_decision(proposed["approval"]["subject"], "批准")

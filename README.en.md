@@ -1,8 +1,8 @@
 # Phone Control · AstrBot Phone Control Plugin
 
-[Project home](README.md) · [中文教程](README.zh-CN.md) · [UI tasks and two devices](docs/UI_TASKS.md) · [Changelog](CHANGELOG.md) · [0.12 upgrade notes](docs/RELEASE_0_12.md) · [App API v2](docs/APP_API_V2.md)
+[Project home](README.md) · [中文教程](README.zh-CN.md) · [UI tasks and two devices](docs/UI_TASKS.md) · [Changelog](CHANGELOG.md) · [0.12 upgrade notes](docs/RELEASE_0_12.md) · [App API v3](docs/APP_API_V2.md)
 
-Let AstrBot learn about and control an Android phone through chat. Plugin version **0.12.1**, with Android App **0.6.1**, which ships as two packages:
+Let AstrBot learn about and control an Android phone through chat. Plugin version **0.12.2**, with Android App **0.6.2**, which ships as two packages:
 
 - **Personal (Phone Control)**: installed on your main phone. It handles sensing, reminders and the night guard. It reports battery, foreground app and usage time, syncs Health Connect data, forwards notifications, creates reminders, and warns, suspends and restores apps when you watch videos late at night. **It does not accept remote control**: no screenshots, screen reading, taps, swipes or typing, and no UI automation.
 - **Bot (Phone Control Bot)**: installed on a phone dedicated to the Bot. It is the only device that executes remote control and approved UI tasks: opening apps, tapping nodes, typing approved text, scrolling and going back.
@@ -22,9 +22,9 @@ Android App: [AstrBot Phone Agent App](https://github.com/Tauru-t6/astrbot-phone
 | Night guard (warn, suspend and restore video apps) | Yes | No |
 | Chat reminders (delivered back to the original conversation) | Yes | No |
 | Fixed actions (`phone_action`) | Sensing and suspend/restore only | Not through this tool; uses UI tasks |
-| UI tasks (observe, choose, execute, verify) | Propose and approve | Execute (the only executor) |
+| UI tasks (observe, choose, execute, verify) | Request and approve through chat | Approve local tasks and execute them |
 | Screenshot, screen reading, tap, swipe, input | Rejected on the phone and on the server | Yes (dangerous actions need on-device confirmation) |
-| Saved tasks, resumed runs, Bot schedules | Propose and approve | Execute |
+| Saved tasks, resumed runs, Bot schedules | QR credentials are device-scoped | Manage and execute tasks on this device |
 | QR pairing and device self-check | Yes | Yes |
 
 ## 1. Architecture
@@ -45,7 +45,7 @@ Each phone registers separately, and the plugin stores registration, status and 
 
 ## 2. Prerequisites
 
-- A server running AstrBot 4.22 or newer (4.25+ recommended for the dashboard features).
+- The core plugin requires AstrBot 4.22+. The dedicated Phone Control page requires AstrBot 4.25+.
 - The Personal build on your main phone, the Bot build on the Bot's phone, and Shizuku on both.
 - Phones and server that can reach each other over a trusted LAN or the same Tailscale tailnet. A Relay can be deployed as a fallback (see “Relay fallback deployment”).
 - Shizuku started on each phone and authorized for the matching App. On the main phone, Shizuku is needed only for night-guard suspend/restore; nothing else there requires it.
@@ -203,7 +203,7 @@ The user ID is the sender ID that the chat platform passes to AstrBot. For QQ On
 
 Relative paths are resolved below AstrBot's `data/plugin_data/astrbot_plugin_phone_agent/`; only absolute paths are written elsewhere. Reminder, timeline, notification and task files can contain personal text. Do not commit them to Git.
 
-Example for `app_direct_urls`: `http://phone-lan.example:8260,http://phone-tailnet.example:8260`. Up to the first 8 unique addresses are used; put the LAN address before the Tailscale address. The plugin health-checks the candidates in order (up to about 3 seconds each), and direct attempts and Relay share one command timeout budget.
+Set `app_direct_urls` to alternate addresses of the same personal phone, such as `http://192.168.1.20:8260,http://100.64.1.20:8260`. The Bot app registers its own addresses on port `8261` by default. Each device uses up to eight unique addresses in order. Put LAN before Tailscale. Direct attempts and Relay share a single timeout budget.
 
 ## 6. Connect the phones
 
@@ -248,6 +248,8 @@ Steps:
 Public addresses must use HTTPS. Pairing over plain HTTP accepts only loopback, LAN or Tailscale addresses. If the gateway is bound to a loopback address, the phone has to reach it through a proxy and cannot connect to `127.0.0.1` directly.
 
 After pairing you can revoke a device individually from the dashboard. A revoked device has its later requests and task steps rejected and must be paired again. If a pairing code was redeemed but the device never finished registering (for example because the response was lost), generate a new code for the same device ID in the dashboard to recover.
+
+After replacing or factory-resetting a phone, the App comes back under a new device ID. Use **Remove** on the old entry first: revoking only invalidates the credential and leaves the row holding the personal or Bot role. Then generate a new code for the same role.
 
 ### 6.3 Manual entry (fallback)
 
@@ -333,7 +335,7 @@ By default only `phone_action`, `phone_task_propose`, `phone_app_policy` and `ph
 
 Any action that changes the phone requires a person's approval by default.
 
-1. **Server-side proposals**: the mutating actions in `phone_action` (open or close an app, tap, type, lock, wake, go home and so on) return `approval_required` and point to `phone_task_propose` instead of running. Direct execution is allowed only when `allow_legacy_direct_phone_action` is explicitly enabled (it only matters for the ADB diagnostics backend).
+1. **Server-side proposals** With the App backend, `phone_action` targets the personal phone. Suspending one app or the default list returns `awaiting_approval=true`. Restores can run immediately. Use `phone_ui_task` to propose opening an app, tapping or entering text on the Bot phone. `allow_legacy_direct_phone_action` applies only to the ADB diagnostics backend.
 2. **Scope approval**: a UI task is bound to a device, a single app, the exact text it may type, completion conditions and a step limit. Approval happens in the App's pending-decisions screen or the floating card on the phone. The model can only choose nodes that exist on the page; it cannot invent coordinates or widen the scope.
 3. **On-device confirmation**: dangerous actions such as screenshots, screen reading, taps, input and location show a confirmation dialog on the phone, and each can be released individually under “Privacy and automation”. By default only screenshots skip confirmation. Continuous UI tasks additionally require the **Read UI nodes** and **Operate UI** no-confirmation switches to be turned on explicitly on the Bot phone.
 
@@ -380,7 +382,7 @@ To start one, describe the goal in chat. The model calls `phone_ui_task` to crea
 
 (Search Bilibili on the Bot phone for Kotlin tutorials and send me the first three titles.)
 
-When the proposal arrives, check the device, app, allowed text, completion conditions and step limit in the App, then approve. Results contain only the fields you selected (title is required; author, duration and URL may be empty), 1–10 items, all taken from page content that was re-read and verified.
+Check the device, app, allowed text, completion conditions and step limit, then approve in the requester's private chat or on the Bot phone. A QR-paired personal phone can approve only its own tasks. Results include 1–10 verified items with the selected fields. The title is required. Author, duration and URL may be empty.
 
 Limits:
 
@@ -660,7 +662,7 @@ systemctl --user --no-pager status phone-agent-relay.service
 journalctl --user -u phone-agent-relay.service -n 60 --no-pager
 ```
 
-The repository also ships a system-level template, [`phone-agent-relay.service`](deploy/relay/phone-agent-relay.service). If you use it, change `ExecStart`, `RELAY_STATE`, `ReadWritePaths` and the token to match your deployment, and do not treat the system template's `multi-user.target` as the target of a user service.
+For system-wide deployment, use [phone-agent-relay.service](deploy/relay/phone-agent-relay.service). Install the script at `/opt/phone-agent-relay/relay_server.py` and the environment settings above at `/etc/phone-agent-relay.env` (root-owned, mode 0600). systemd runs the service as a dynamic user and manages `/var/lib/phone-agent-relay/`. When migrating, stop the old service, back up its state and transfer the queue into `relay_state.json`. Verify access by the new service before switching traffic.
 
 To keep it running after you disconnect over SSH, an administrator can enable linger for that user. Keep `systemctl --user` and system-level `sudo systemctl` apart.
 
@@ -724,7 +726,7 @@ App commands carry `created_at` and `deadline`, and the phone refuses a command 
 
 | Tool | Purpose | Switch |
 | --- | --- | --- |
-| `phone_action` | Run one allowlisted fixed phone action. On the main phone only sensing and suspend/restore actions are allowed; mutating actions point to a proposal instead | None (always on) |
+| `phone_action` | Read personal phone status, propose app suspension or release a hold | None (always on) |
 | `phone_task_propose` | Plan a multi-step fixed task and create a proposal awaiting approval | `enable_task_execute` |
 | `phone_ui_task` | Create a UI task proposal for the Bot phone | `enable_ui_tasks`, `enable_task_execute`, `enable_observe_tool` |
 | `phone_task_status` | Read a task's progress and verified results | None (always on) |
@@ -767,7 +769,7 @@ More documentation in this repository:
 - [Proactive context plugin source and configuration](companion-context)
 - [xiaomi-sync wrapper script and service templates](deploy/xiaomi-sync)
 - [Relay service and templates](deploy/relay)
-- [App API v2](docs/APP_API_V2.md)
+- [App API v3](docs/APP_API_V2.md)
 - [UI tasks and two devices](docs/UI_TASKS.md)
 - [Changelog](CHANGELOG.md)
 

@@ -157,6 +157,45 @@ class ScheduleTests(unittest.TestCase):
         self.schedule(now=self.at() + 12)
         self.assertFalse(self.store.due(now=self.at() + 30, available=lambda _: True))
 
+    def test_same_device_reserves_one_schedule_while_another_phone_can_run(self):
+        self.schedule()
+        second = self.schedule()
+        self.schedule(device_id="bot-2")
+        reservations = self.store.due(now=self.at(), available=lambda _: True)
+        self.assertEqual([item["claim"]["device_id"] for item in reservations], [DEVICE, "bot-2"])
+        self.assertFalse(self.store.due(now=self.at()+15, available=lambda _: True))
+        waiting = self.store.schedules[second["schedule_id"]]
+        self.assertEqual((waiting["used_runs"], waiting["model_calls_reserved"], waiting["daily_counts"]), (0, 0, {}))
+
+    def test_undispatched_refund_is_atomic_idempotent_and_does_not_replay_the_slot(self):
+        row = self.schedule(daily_times=["18:00", "18:01"], max_runs=1, max_model_calls=8)
+        claim = self.store.due(now=self.at(), available=lambda _: True)[0]["claim"]
+        self.store.bind_claim(claim["claim_id"], "preflight")
+        with patch.object(library, "write_json_atomic", side_effect=OSError("full")), self.assertRaises(OSError):
+            self.store.finish_claim(claim["claim_id"], status="skipped", refund_reservation=True)
+        self.assertEqual(self.store.schedules[row["schedule_id"]]["used_runs"], 1)
+        for _ in range(2):
+            self.store.finish_claim(claim["claim_id"], status="skipped", refund_reservation=True)
+        reloaded = library.TaskLibrary(self.path)
+        self.assertFalse(reloaded.invalid)
+        saved = reloaded.schedules[row["schedule_id"]]
+        self.assertEqual((saved["used_runs"], saved["model_calls_reserved"], saved["daily_counts"]), (0, 0, {}))
+        self.assertFalse(reloaded.due(now=self.at()+30, available=lambda _: True))
+        self.assertEqual(len(reloaded.due(now=self.at(10, 1), available=lambda _: True)), 1)
+
+    def test_template_deletion_before_commit_cannot_orphan_a_schedule(self):
+        instantiate = self.store.instantiate
+
+        def delete_after_read(template_id, *args):
+            result = instantiate(template_id, *args)
+            self.store.delete_template(template_id, OWNER)
+            return result
+
+        with patch.object(self.store, "instantiate", side_effect=delete_after_read), self.assertRaisesRegex(ValueError, "template_not_found"):
+            self.schedule()
+        self.assertFalse(self.store.schedules)
+        self.assertFalse(library.TaskLibrary(self.path).invalid)
+
     def test_offline_personal_quiet_expired_unapproved_and_overbudget_cannot_dispatch(self):
         row = self.schedule(max_model_calls=8)
         self.assertFalse(self.store.due(now=self.at(), available=lambda _: False))
